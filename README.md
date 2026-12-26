@@ -324,6 +324,15 @@ timestamp can remain cached. This template cache is separate from static-file
 content hashing. Template files are trusted application inputs and do not use
 the rooted static-file snapshot boundary.
 
+For a desktop view, call `render-isolated` (`render_isolated` in Ny) from
+`nilweb.template.render` with the same `name`, `page-data` and `root` as
+`render-file`. Each call reads the trusted template, layouts and includes
+from disk and leaves the server cache untouched. It uses the same escaping,
+control flow and error reporting as the server. Native consumers can use
+this entry point without linking the shared cache, which still requires
+the VM. Run `./tests/test-isolated-render.sh` with `NIL_SDK` set to test
+the native and VM renderers and verify cache isolation on the VM.
+
 ## Differences from NyWeb
 
 **Routes name their handlers.** NyWeb used page classes implementing `IPage`.
