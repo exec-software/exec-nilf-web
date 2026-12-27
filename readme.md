@@ -1,7 +1,7 @@
 # nil-web
 
 Build server-rendered websites and HTTP endpoints in
-[Matrix](https://github.com/exec-software/exec-nil-framework). nil-web
+[Matrix](https://github.com/exec-software/exec-nilf). nil-web
 matches requests to named handlers, renders `.nilhtml` pages, and serves
 static files. A handler takes a request record and returns a response, so
 you can test application behavior without opening a socket.
@@ -12,9 +12,9 @@ you can test application behavior without opening a socket.
 
 Use a NIL SDK with the socket, random, rooted file snapshot, and binary text
 APIs. The [CI workflow](.github/workflows/test.yml) pins a compatible
-[framework revision](https://github.com/exec-software/exec-nil-framework/tree/93515c3d4c2b6e0e7c3b870eb283fce26392d613).
+[framework revision](https://github.com/exec-software/exec-nilf/tree/93515c3d4c2b6e0e7c3b870eb283fce26392d613).
 To build it from source, follow the
-[SDK build guide](https://github.com/exec-software/exec-nil-framework/blob/93515c3d4c2b6e0e7c3b870eb283fce26392d613/docs/getting-started/index.md)
+[SDK build guide](https://github.com/exec-software/exec-nilf/blob/93515c3d4c2b6e0e7c3b870eb283fce26392d613/docs/getting-started/index.md)
 at that revision.
 
 The shell scripts look for `../exec-nil-framework/sdk` by default. If the
@@ -109,7 +109,7 @@ synchronously on the event loop. A slow handler can delay other requests.
 For inbound HTTPS, run a TLS terminator in front of the server. The server
 profile excludes HTTP/2, automatic response compression, reverse proxying,
 and native networking.
-The [platform checks](https://github.com/exec-software/exec-nil-framework-web/actions/workflows/test.yml)
+The [platform checks](https://github.com/exec-software/exec-nilf-web/actions/workflows/test.yml)
 exercise the interpreter on Linux, Windows, and Intel and Apple Silicon
 macOS against the pinned framework source. They cover that source build
 only.
@@ -125,3 +125,7 @@ The [unit suite](tests/run-tests.matrix) runs in the interpreter. The
 request framing, deadlines, and [static file behavior](tests/test_static_snapshot.py).
 
 [Contributing](CONTRIBUTING.md) · [Contributors](contributors.md) · [Security](SECURITY.md) · [MIT license](LICENSE)
+
+## Source package
+
+[Package NIL Web with Djinn](docs/djinn.md).

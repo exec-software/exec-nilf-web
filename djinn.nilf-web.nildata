@@ -1,0 +1,21 @@
+nildata 1
+object
+  schema is "djinn.project.v1"
+  name is "nilf-web"
+  version is "v1-rc.1"
+  build is an object
+    driver is "project"
+    versionFile is "version"
+    licenseFile is "LICENSE"
+    packageFiles is an array
+      item is "nil.project.nildata"
+      item is "nil.web.nildata"
+      item is "src"
+      item is "web"
+      item is "scripts"
+    end array
+    test is an array
+      item is "scripts/test.sh"
+    end array
+  end object
+end object

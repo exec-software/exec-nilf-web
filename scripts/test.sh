@@ -5,8 +5,9 @@
 # nilcompiler, nilinterpreter and nilstd/). It defaults to the sibling
 # checkout, which is where it is during development.
 set -e
-SDK="${NIL_SDK:-$(cd "$(dirname "$0")/../../exec-nil-framework/sdk" && pwd)}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/sdk.sh"
+SDK="$(nilweb_sdk "$ROOT")"
 # A published SDK stages the standard library at nilstd/; a framework checkout
 # keeps it at nilstd/src. Take whichever is there rather than making the caller
 # know which kind of tree NIL_SDK points at.
