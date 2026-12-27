@@ -1,3 +1,6 @@
 build/
 *.nil
 *.hot*.so
+
+# Local Djinn packages and build outputs
+/.execute/djinn-void/

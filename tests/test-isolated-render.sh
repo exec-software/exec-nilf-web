@@ -2,7 +2,8 @@
 # Exercise the actual native and VM entry points in separate processes.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-sdk=$(cd "${NIL_SDK:-$root/../exec-nil-framework/sdk}" && pwd)
+. "$root/scripts/sdk.sh"
+sdk=$(nilweb_sdk "$root")
 stdlib="$sdk/nilstd"
 if [ -d "$stdlib/src" ]; then stdlib="$stdlib/src"; fi
 out=$(mktemp -d "${TMPDIR:-/tmp}/nilweb-isolated.XXXXXXXX")

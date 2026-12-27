@@ -1,6 +1,6 @@
 # Reporting security issues
 
-Use the repository's enabled [private vulnerability reporting](https://github.com/exec-software/exec-nil-framework-web/security/advisories/new).
+Use the repository's enabled [private vulnerability reporting](https://github.com/exec-software/exec-nilf-web/security/advisories/new).
 If that option is unavailable, open a minimal issue requesting a private
 contact channel without including exploit details, credentials, or private
 data. Ordinary bugs can be reported publicly.
