@@ -23,7 +23,7 @@ import sys
 import time
 
 REPO = Path(__file__).resolve().parents[1]
-UNIT_CHECKS = 1177  # Includes streaming response framing and Content-Range checks.
+UNIT_CHECKS = 1180  # Includes ASCII field name comparison and response framing checks.
 WIRE_CHECKS = 65  # Includes route-specific POST budgets and the real first-byte deadline.
 STATIC_CHECKS = 15
 WIRE_ORACLE_CHECKS = 16

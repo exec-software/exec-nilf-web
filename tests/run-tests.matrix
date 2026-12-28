@@ -57,6 +57,12 @@ scan-tests returns nothing begin paragraph
         actual being (same-folded with left being "Content-Type", right being "content-type")
     evaluate is-true with label being "different names do not fold together",
         actual being not (same-folded with left being "Accept", right being "Accept-Encoding")
+    evaluate is-true with label being "identical field names match",
+        actual being (same-folded with left being "Host", right being "Host")
+    evaluate is-true with label being "equal length alone does not make names match",
+        actual being not (same-folded with left being "Host", right being "Date")
+    evaluate is-true with label being "folding preserves non-ASCII bytes",
+        actual being not (same-folded with left being "É", right being "é")
     evaluate is-true with label being "whitespace is blank", actual being (nilweb.text.scan::is-blank with input being "   ")
     give nothing
 end paragraph

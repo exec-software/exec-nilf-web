@@ -31,6 +31,11 @@ the byte-level WebSocket handshake and frames, MIME processing and IMAP
 mailbox encoding. Applications retain endpoint selection, trust policy,
 mail transport, authentication and SMTPUTF8 negotiation.
 
+Check exact matches and unequal byte lengths before folding field names.
+Many calls scan the same header list for different names. ASCII folding
+preserves byte length, so only distinct strings of equal length require
+case conversion. This avoids unnecessary work in bounded event loops.
+
 ## Tradeoffs
 
 A large upload still needs a full bounded request buffer. The shared
@@ -39,11 +44,13 @@ Streaming downloads shift responsibility for consuming and validating each
 fragment to the caller. TLS and internationalized domains require an
 interpreter built with OpenSSL and ICU respectively. The optional Linux
 protocol suite exercises these features separately from the portable
-HTTP tests.
+HTTP tests. The length check depends on ASCII-only case conversion.
+Revisit it if this comparison ever uses a length-changing mapping.
 
 ## Verification
 
-Run `./scripts/test.sh` for the Matrix suite. Run
+Run `./scripts/test.sh` for the Matrix suite, including exact, different-length,
+equal-length, mixed-case and non-ASCII comparisons. Run
 `./scripts/test-protocols.sh` on a Linux interpreter with TLS and IDNA
 enabled. Both textual and binary NIL exercise the loopback services and
 synthetic mail fixtures. The [wire harness](../../scripts/test-http-wire.py)
