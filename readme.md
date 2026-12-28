@@ -10,15 +10,12 @@ you can test application behavior without opening a socket.
 
 ## Run the example
 
-Use a NIL SDK with the socket, random, rooted file snapshot, and binary text
-APIs. The [CI workflow](.github/workflows/test.yml) pins a compatible
-[framework revision](https://github.com/exec-software/exec-nilf/tree/93515c3d4c2b6e0e7c3b870eb283fce26392d613).
-To build it from source, follow the
-[SDK build guide](https://github.com/exec-software/exec-nilf/blob/93515c3d4c2b6e0e7c3b870eb283fce26392d613/docs/getting-started/index.md)
-at that revision. When building from a framework checkout, run
-`git submodule update --init --recursive` there before configuring CMake.
-The current pin has no submodules. Newer framework revisions use this step
-to fetch the source units recorded by the parent commit.
+Use a matched NIL compiler, interpreter and standard library with the
+socket, TLS, random, rooted file snapshot and binary text declarations.
+The [platform workflow](.github/workflows/test.yml) records the exact
+framework revision used for server checks. Follow the SDK build guide
+in that checkout. Run `git submodule update --init --recursive` before
+configuring CMake to fetch the pinned source units.
 
 The [shell scripts](scripts/sdk.sh) use `NIL_SDK` when set. Otherwise they
 look for `../exec-nilf/sdk` first and fall back to `../exec-nil-framework/sdk`.
@@ -109,9 +106,12 @@ The server handles HTTP/1.0 and HTTP/1.1 through the NIL interpreter.
 Socket I/O is nonblocking. Handlers and filesystem operations run
 synchronously on the event loop. A slow handler can delay other requests.
 
-For inbound HTTPS, run a TLS terminator in front of the server. The server
-profile excludes HTTP/2, automatic response compression, reverse proxying,
-and native networking.
+The example server listens over plain HTTP. Applications can use a TLS
+terminator or [start a TLS engine](docs/http.md#application-managed-listeners)
+on an OpenSSL-enabled Linux interpreter. The server profile excludes
+HTTP/2, automatic response compression, reverse proxying and native networking.
+[WebSocket and mail helpers](docs/http.md#websocket-and-mail) are available
+to applications that manage their own connections.
 The [platform checks](https://github.com/exec-software/exec-nilf-web/actions/workflows/test.yml)
 exercise the interpreter on Linux, Windows, and Intel and Apple Silicon
 macOS against the pinned framework source. The
@@ -127,6 +127,9 @@ revision and its source units. The results cover that source build only.
 The [unit suite](tests/run-tests.matrix) runs in the interpreter. The
 [platform harness](scripts/test-platform.py) also exercises loopback HTTP,
 request framing, deadlines, and [static file behavior](tests/test_static_snapshot.py).
+On Linux, `./scripts/test-protocols.sh` exercises HTTP and TLS, WebSocket
+and mail on both NIL encodings. It needs a matching SDK with OpenSSL and
+ICU enabled, Python 3 and the OpenSSL command line tool.
 
 [Contributing](CONTRIBUTING.md) · [Contributors](contributors.md) · [Security](SECURITY.md) · [MIT license](LICENSE)
 

@@ -16,7 +16,7 @@ concurrency:
 # Build the interpreter and host file boundary from this exact public revision.
 # These jobs qualify source consumers, not a packaged SDK or native networking.
 env:
-  NIL_FRAMEWORK_REVISION: 93515c3d4c2b6e0e7c3b870eb283fce26392d613
+  NIL_FRAMEWORK_REVISION: 3acb31d9c4f4a9debd2df98c05aaeb10a565719a
   PYTHONDONTWRITEBYTECODE: '1'
   PYTHONUTF8: '1'
   HOMEBREW_NO_AUTO_UPDATE: '1'

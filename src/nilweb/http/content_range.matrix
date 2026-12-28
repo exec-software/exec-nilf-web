@@ -1,0 +1,55 @@
+!!! Parse the bytes unit of Content-Range (RFC 9110 section 14.4).
+!!! The caller checks the status, requested interval and actual body length.
+book nilweb.http.content_range
+
+read nil.std.core
+read nil.std.text
+read counted-size, bounded-size, trim-ows from nilweb.http.framing
+read header-field, field-values from nilweb.http.headers
+read after-first, before-first, same-folded from nilweb.text.scan
+
+public content-range begin record
+    field satisfied as boolean
+    field length-known as boolean
+    field first-byte as number
+    field last-byte as number
+    field complete-length as number
+end record
+
+constant maximum-position as number is 9223372036854775807
+constant invalid-range as text is "Invalid HTTP byte Content-Range."
+
+public parse-byte-content-range receives stated as text returns Result of content-range, text begin paragraph
+    when (the length of stated) is greater than 8192 then give Result.Error holding (invalid-range) end when
+    value cleaned is trim-ows with stated
+    when not (same-folded with (before-first with cleaned, " "), "bytes") then give Result.Error holding (invalid-range) end when
+    value range-form is after-first with cleaned, " "
+    value interval is before-first with range-form, "/"
+    value total is after-first with range-form, "/"
+    value known is total does not equal "*"
+    value size is bounded-size with total, 10, maximum-position
+    when known and (not size.valid or size.oversized) then give Result.Error holding (invalid-range) end when
+    when interval equals "*" then
+        when not known then give Result.Error holding (invalid-range) end when
+        give Result.Ok holding (build content-range with satisfied being no, length-known being yes,
+            first-byte being 0, last-byte being 0, complete-length being size.amount)
+    end when
+
+    value first is bounded-size with (before-first with interval, "-"), 10, maximum-position
+    value last is bounded-size with (after-first with interval, "-"), 10, maximum-position
+    when not first.valid or first.oversized or not last.valid or last.oversized
+        or last.amount is less than first.amount or (known and last.amount is at least size.amount) then
+        give Result.Error holding (invalid-range)
+    end when
+    give Result.Ok holding (build content-range with satisfied being yes, length-known being known,
+        first-byte being first.amount, last-byte being last.amount, complete-length being size.amount)
+end paragraph
+
+!!! Content-Range is a singleton field. Ambiguous responses must not be joined.
+public read-byte-content-range receives fields as array of header-field returns Result of content-range, text begin paragraph
+    value ranges is field-values with fields, "Content-Range"
+    when (the length of ranges) does not equal 1 then
+        give Result.Error holding ("Expected exactly one HTTP Content-Range field.")
+    end when
+    give parse-byte-content-range with ranges at 0
+end paragraph

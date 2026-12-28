@@ -1,0 +1,27 @@
+book checks.mail_idna
+
+read everything from nil.std.core
+read nil.std.text
+read everything from nilweb.mail.mime
+
+main returns number begin paragraph
+    !!! Addresses are assembled from synthetic labels under the reserved example domain.
+    value unicode-domain is "jõgeva.example"
+    value encoded-domain is "xn--jgeva-dua.example"
+    value supplied is nil.std.text::to_upper with encoded-domain
+    value recipients is mail-utf8-recipients with ("reader@" plus unicode-domain plus ", équipe@Faß.example, alice@" plus supplied)
+    when recipients.is-error with nothing then give 1 end when
+    value addresses is recipients.unwrap with nothing
+    when (addresses at 0) does not equal ("reader@" plus encoded-domain) or (addresses at 1) does not equal "équipe@faß.example"
+        or (addresses at 2) does not equal ("alice@" plus supplied) then give 2 end when
+    when (mail-address-uses-utf8 with (addresses at 0)) or not (mail-address-uses-utf8 with (addresses at 1)) then give 3 end when
+    value message is write-utf8-text-mail with "sender@例え.example", addresses, "Domain fixture", "Example content",
+        "<idna@example.com>", "", [], 1711111111111
+    value sender-domain is "xn--r8jz45g.example"
+    when message.is-error with nothing or not (nil.std.text::contains with (message.unwrap with nothing), ("From: sender@" plus sender-domain)) then give 4 end when
+    repeat for each invalid in ["reader@foo‍.example", "malformed@a..é", "reader@jõgeva.example/route"]
+        when (normalize-mail-utf8-address with invalid).is-ok with nothing then give 5 end when
+    end repeat
+    say "Unicode domains use the correct A-label or U-label form and preserve supplied ASCII addresses."
+    give 0
+end paragraph

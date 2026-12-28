@@ -56,7 +56,7 @@ fixed 20-second deadline, and the idle timeout between requests is 30 seconds.
 Additional fragments do not reset the partial request deadline.
 
 The [framer](../src/nilweb/http/framing.matrix) caps each wire request,
-headers included, at 1 MiB. One additional socket read can retain up to
+headers included, at 1 MiB by default. One additional socket read can retain up to
 64 KiB of pipelined data. Application middleware can set a smaller body limit.
 
 - Lines require CRLF. Identical repeated `Content-Length` values are allowed.
@@ -71,6 +71,36 @@ headers included, at 1 MiB. One additional socket read can retain up to
 
 [Wire tests](../scripts/test-http-wire.py) exercise message boundaries,
 backpressure, half-closed connections, and deadlines.
+
+### Application-managed listeners
+
+Call `start-tls-engine(host, port, limit, certificate-chain-pem, private-key-pem)`
+for a TLS listener and `start-engine` for a plain listener. Drive each one
+with `pump` and `sweep-idle`, then call `stop-engine` for each owner.
+TLS handshakes have a five-second deadline and shutdown has two seconds.
+A stopped listener leaves other engines’ socket registrations intact.
+
+Before accepting clients, call `allow-large-post(server, target, maximum)`
+or `allow-large-post-segment(server, prefix, suffix, maximum)` and check
+the boolean result. The maximum includes headers and must exceed 1 MiB
+and be at most 32 MiB. Only fixed-length POSTs qualify. Header and chunked
+request limits stay at 1 MiB. Registering the same route replaces its
+limit. Exact targets win over segment matches.
+
+A prefix such as `/items/` and suffix `/save` admit one raw identifier,
+as in `/items/A-19/save`. An empty suffix places the identifier last.
+Identifiers contain 1–256 unreserved ASCII bytes or colons. Dot and
+double-dot components, escaped bytes, additional slashes and queries
+cannot match a segment rule. Partial large uploads share a reservation
+budget of twice the largest configured limit per engine. A request that
+would exceed that budget receives 503.
+
+For asynchronous work, use `defer-reply` once for up to 35 seconds and
+check `awaiting-reply` before responding. For a fixed-length stream, keep
+the receipt from `begin-stream-reply` and use `stream-reply-budget` before
+each `write-stream-reply`. Abort incomplete streams with `abort-stream-reply`.
+The [streaming fixture](../tests/stream-reply-server.matrix) shows how to
+supply fragments without blocking the event loop.
 
 ## Static files
 
@@ -124,8 +154,9 @@ termination can lose buffered lines.
 ## Outbound HTTP and HTTPS
 
 The [client](../src/nilweb/http/client.matrix) sends one HTTP/1.1 request
-per connection. It supports GET, HEAD, and POST, owns the Host and framing
-headers, caps the request at 1 MiB, and follows no redirects.
+per connection. GET, HEAD and DELETE have no body. POST, PUT and PATCH
+can carry a body. The client owns the Host and framing headers, caps the
+request at 1 MiB by default, and follows no redirects.
 
 - `start-client(port, method, target, fields, body, timeout-ms)` connects
   to `127.0.0.1` over plain HTTP.
@@ -134,12 +165,21 @@ headers, caps the request at 1 MiB, and follows no redirects.
   host name or IP address. Choose a trusted destination in the application.
   Pass an empty `ca-file` for OpenSSL’s default trust paths or a PEM file
   for explicit trust roots.
+- `start-client-bounded` and `start-https-client-bounded` take an additional
+  final argument for the maximum total request bytes, from 1 byte to 32 MiB.
+- `start-https-client-at-addresses` takes the bounded HTTPS arguments with
+  one to eight numeric addresses immediately after the host. It dials only
+  those addresses and retains the host for TLS identity and HTTP authority.
+- `start-pinned-https-client` requires an exact SHA-256 leaf certificate pin
+  in place of a CA file. Use this only when the application already has
+  a trusted pin for that peer.
+- `start-verified-stream` and `poll-verified-stream` return an authenticated
+  socket for another protocol. Call `cancel-verified-stream` on a pending
+  operation you no longer need. The recipient owns a transferred socket.
 
 Use an interpreter with nonblocking numeric connections, asynchronous
-resolution, and a monotonic clock. HTTPS also requires the TLS-enabled
-Linux interpreter. The server workflow’s SDK pin covers the server tests.
-Check that your SDK provides `nil.std.net.begin_tls` and `poll_tls` before
-building a client.
+resolution and a monotonic clock. HTTPS requires an OpenSSL-enabled Linux
+interpreter built with `NIL_ENABLE_OPENSSL_TLS=ON`.
 
 Call `poll-client(client)` from the event loop. Each poll transfers up to
 64 KiB in each direction without changing the server’s watch set or ready
@@ -152,6 +192,14 @@ separate the headers, body, and surplus bytes. Start with
 `make-response-decoder(body-limit)` or `make-head-response-decoder()` for
 HEAD. Pass raw fragments to `feed-response` and signal EOF with
 `finish-response`. Check each batch for a failure before consuming its body.
+
+The regular decoder accepts up to 512 MiB. For larger downloads, use
+`make-streaming-response-decoder(body-limit)` with a limit up to 1 TiB.
+Consume each returned fragment as it arrives. Each input fragment is
+limited to 64 KiB. For range requests, `read-byte-content-range` from
+[`nilweb.http.content_range`](../src/nilweb/http/content_range.matrix)
+parses a single response header. The caller checks the response status,
+requested interval and actual byte count.
 
 To exercise loopback HTTP with textual and binary NIL, set `NIL_SDK` to a
 packaged SDK and run this command from the repository root.
@@ -174,3 +222,27 @@ Fragments and lines are limited to 64 KiB each. Buffered data fields are
 limited to 256 KiB including line terminators. Malformed UTF-8 or a limit
 violation closes the decoder and discards that call’s events. Metadata from
 successful calls remains available. See the [HTML event stream rules](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation).
+
+## WebSocket and mail
+
+The [WebSocket client](../src/nilweb/websocket/client.matrix) opens
+verified TLS connections or numeric loopback connections. Drive the
+handshake and frames with `poll-websocket`. Queue up to eight messages
+and 512 KiB together with `send-websocket-messages`. Finish with
+`close-websocket` or release the connection with `cancel-websocket`.
+Compression, subprotocol negotiation and redirects are outside this client.
+
+The [MIME module](../src/nilweb/mail/mime.ny) builds plain text messages
+and extracts headers and visible text from messages up to 1 MiB.
+It skips attachments. The [mailbox module](../src/nilweb/mail/mailbox.ny)
+handles IMAP modified UTF-7. Applications own SMTP and IMAP connections
+and negotiate SMTPUTF8. For internationalized domain normalization,
+build the interpreter with `NIL_ENABLE_ICU_IDNA=ON`.
+
+To exercise the Linux protocols from a source build, pass the matching
+tools and standard library to the test script.
+
+```sh
+./scripts/test-protocols.sh ../exec-nilf/build/bin/nilcompiler \
+  ../exec-nilf/build/bin/nilinterpreter ../exec-nilf/nilstd/src
+```

@@ -1,0 +1,123 @@
+book checks.mail_mime
+
+read everything from nil.std.core
+read nil.std.text
+read everything from nilweb.mail.mime
+read encode-imap-mailbox, decode-imap-mailbox from nilweb.mail.mailbox
+
+require receives actual as boolean, description as text returns nothing begin paragraph
+    when not actual then evaluate panic with description end when
+end paragraph
+
+main returns number begin paragraph
+    value recipients is (mail-recipients with "one@example.com, two@example.com").unwrap with nothing
+    value thread is "<original@example.com>"
+    value encoded is (write-text-mail with "sender@example.com", recipients, "日本語 subject", "Fixture body", "<new@example.com>", thread, [thread],
+        1711111111111).unwrap with nothing
+    value decoded is (read-mail-message with encoded, no).unwrap with nothing
+    evaluate require with (decoded.sender equals "sender@example.com" and decoded.subject equals "日本語 subject"
+        and decoded.content equals "Fixture body" and decoded.message-id equals "<new@example.com>"
+        and decoded.date equals "2024-03-22T12:38:31.000Z"), "Text MIME should round trip."
+    evaluate require with ((mail-recipients with ("one@example.com" plus newline plus "Bcc: other@example.com")).is-error with nothing),
+        "Envelope addresses cannot inject headers."
+    value encoded-domain is "xn--jgeva-dua.example"
+    value international is "équipe@" plus encoded-domain
+    value utf8-list is (mail-utf8-recipients with (international plus ", one@example.com")).unwrap with nothing
+    evaluate require with ((the length of utf8-list) equals 2 and (utf8-list at 0) equals international
+        and (mail-address-uses-utf8 with international) and not (mail-address-uses-utf8 with ("mail@" plus encoded-domain))),
+        "Recognize a UTF-8 local part separately from ASCII internationalized domain labels."
+    evaluate require with ((mail-recipients with international).is-error with nothing and not (mail-utf8-address with "é..quipe@example.com")
+        and not (mail-utf8-address with "é <untrusted@example.com>") and not (mail-utf8-address with ("équipe@example.com" plus newline plus "X: y"))),
+        "Keep international address syntax and header boundaries checked."
+    value utf8-wire is (write-utf8-text-mail with "送り手@example.com", utf8-list, "Unicode envelope", "Content",
+        "<utf8@example.com>", "", [], 1711111111111).unwrap with nothing
+    value utf8-details is (read-mail-message with utf8-wire, no).unwrap with nothing
+    evaluate require with (utf8-details.sender equals "送り手@example.com" and utf8-details.content equals "Content"
+        and (nil.std.text::contains with utf8-wire, international)),
+        "A negotiated UTF-8 message preserves the native sender and recipient."
+    evaluate require with ((read-mail-header with "=?ISO-8859-1?Q?caf=E9?=   =?UTF-8?B?4piD?=") equals "café☃"),
+        "Fold and decode adjacent encoded words."
+    value sample is begin text
+        From: "Sender" <from@example.com>
+        Date: Fri, 22 Mar 2024 18:38:31 +0200
+        Subject: A folded
+         subject
+        Message-ID: <parent@example.com>
+        Content-Type: multipart/mixed; boundary="outer"
+
+        --outer
+        Content-Type: multipart/alternative; boundary="inner"
+
+        --inner
+        Content-Type: text/plain; charset=UTF-8
+        Content-Transfer-Encoding: quoted-printable
+
+        Plain=20caf=C3=A9
+        --inner
+        Content-Type: text/html; charset=UTF-8
+
+        <p>Hidden alternative</p>
+        --inner--
+        --outer
+        Content-Type: text/plain; name="private.txt"
+        Content-Disposition: attachment; filename="private.txt"
+
+        Attachment must not enter preview.
+        --outer--
+    end text
+    value reply is (read-mail-message with sample, no).unwrap with nothing
+    value heads is (read-mail-message with sample, yes).unwrap with nothing
+    evaluate require with (reply.sender equals "from@example.com" and reply.subject equals "A folded subject"
+        and reply.date equals "2024-03-22T16:38:31.000Z" and reply.content equals "Plain café"
+        and reply.message-id equals "<parent@example.com>" and heads.content equals ""), "Bounded MIME should prefer plain text and omit attachments."
+    value forwarded is begin text
+        From: outer@example.com
+        Subject: Forwarded message
+        Content-Type: multipart/mixed; boundary="outer"
+
+        --outer
+        Content-Type: text/plain
+
+        Outer text
+        --outer
+        Content-Type: message/rfc822
+        Content-Disposition: inline
+        Content-Transfer-Encoding: 8bit
+
+        From: Sender <sender@example.com>
+        Subject: Forwarded fixture
+        Date: Fri, 22 Mar 2024 18:38:31 +0200
+        Content-Type: text/plain; charset=UTF-8
+
+        Fwd café!
+        --outer--
+    end text
+    value shown is (read-mail-message with forwarded, no).unwrap with nothing
+    value expected is begin text
+        Outer text
+
+        From: "Sender" <sender@example.com>
+        Subject: Forwarded fixture
+        Date: Fri, 22 Mar 2024 16:38:31 GMT
+
+        Fwd café!
+    end text
+    evaluate require with (shown.sender equals "outer@example.com" and shown.subject equals "Forwarded message"
+        and shown.content equals (nil.std.text::trim with expected)), "Inline message/rfc822 should display an attributed forwarded message."
+    value attached is nil.std.text::replace with forwarded, "Content-Disposition: inline", "Content-Disposition: attachment"
+    value transfer-coded is nil.std.text::replace with forwarded, "Content-Transfer-Encoding: 8bit", "Content-Transfer-Encoding: base64"
+    evaluate require with (((read-mail-message with attached, no).unwrap with nothing).content equals "Outer text"
+        and ((read-mail-message with transfer-coded, no).unwrap with nothing).content equals "Outer text"),
+        "Attached or transfer-coded messages must not enter the text preview."
+    evaluate require with ((mail-html-text with "<p>hello &amp; &#x2603;</p><!-- secret --><script>hidden</script><p>safe</p>") equals
+        ("hello & ☃" plus newline plus "safe")), "HTML fallback should return visible text."
+    evaluate require with ((read-mail-message with (nil.std.text::repeat with "x", 1048577), no).is-error with nothing),
+        "Reject mail exceeding the raw message bound."
+    value mailbox is (encode-imap-mailbox with "客戶&📮").unwrap with nothing
+    evaluate require with (mailbox equals "&W6JiNg-&-&2D3c7g-" and ((decode-imap-mailbox with mailbox).unwrap with nothing) equals "客戶&📮"),
+        "IMAP modified UTF-7 should preserve both Unicode and a literal ampersand."
+    evaluate require with ((decode-imap-mailbox with "BAD&A-").is-error with nothing),
+        "Reject an invalid encoded mailbox segment."
+    say "Bounded MIME text, headers, multipart and attachment guards verified."
+    give 0
+end paragraph

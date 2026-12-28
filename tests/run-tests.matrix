@@ -7,7 +7,7 @@ read everything from nilweb.tests.harness
 read everything from nilweb.tests.sha256
 read everything from nilweb.tests.static_http
 read everything from nilweb.tests.framing
-read run-response-framing-tests from nilweb.tests.response_framing
+read run-response-framing-tests, run-content-range-tests from nilweb.tests.response_framing
 read everything from nilweb.tests.sse
 read nil.std.core
 read nil.std.text
@@ -57,6 +57,12 @@ scan-tests returns nothing begin paragraph
         actual being (same-folded with left being "Content-Type", right being "content-type")
     evaluate is-true with label being "different names do not fold together",
         actual being not (same-folded with left being "Accept", right being "Accept-Encoding")
+    evaluate is-true with label being "identical field names match",
+        actual being (same-folded with left being "Host", right being "Host")
+    evaluate is-true with label being "equal length alone does not make names match",
+        actual being not (same-folded with left being "Host", right being "Date")
+    evaluate is-true with label being "folding preserves non-ASCII bytes",
+        actual being not (same-folded with left being "É", right being "é")
     evaluate is-true with label being "whitespace is blank", actual being (nilweb.text.scan::is-blank with input being "   ")
     give nothing
 end paragraph
@@ -1528,6 +1534,7 @@ main returns number begin paragraph
     evaluate listener-tests with nothing
     evaluate run-framing-tests with nothing
     evaluate run-response-framing-tests with nothing
+    evaluate run-content-range-tests with nothing
     evaluate run-sse-tests with nothing
     evaluate clock-tests with nothing
     evaluate log-tests with nothing

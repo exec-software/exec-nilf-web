@@ -2,6 +2,7 @@ book nilweb.http.wire-client
 
 read everything from nil.std.core
 read nil.std.datetime.std_time
+read nil.std.io.file
 read nil.std.net.socket
 read nil.std.system.std_sys
 read nil.std.text
@@ -17,28 +18,56 @@ validation-checks returns boolean begin paragraph
     value escaped-target is make-client-request with 5000, "GET", "/path?param=%20", empty, ""
     value bad-method is make-client-request with 5000, "CONNECT", "/", empty, ""
     value framed-get is make-client-request with 5000, "GET", "/", empty, "body"
+    value delete-target is make-client-request with 5000, "DELETE", "/v1/jobs/known-job", empty, ""
+    value framed-delete is make-client-request with 5000, "DELETE", "/v1/jobs/known-job", empty, "body"
+    value ending is crlf with nothing
+    value patch-target is make-client-request with 5000, "PATCH", "/item", empty, "é"
+    value patch-empty is make-https-request with "models.example", 443, "PATCH", "/item", empty, ""
+    value patch-oversize is start-client-bounded with 5000, "PATCH", "/item", empty, "body", 1000, 3
+    value put-target is make-client-request with 5000, "PUT", "/item", empty, "é"
+    value put-empty is make-https-request with "models.example", 443, "PUT", "/item", empty, ""
+    value put-oversize is start-client-bounded with 5000, "PUT", "/item", empty, "body", 1000, 3
     value bad-name is add-field with empty, "Bad Name", "value"
     value split-value is add-field with empty, "Custom", "value" plus newline plus "Host: elsewhere"
     value reserved is add-field with empty, "content-LENGTH", "0"
     value bad-field-request is make-client-request with 5000, "GET", "/", bad-name, ""
     value split-request is make-client-request with 5000, "GET", "/", split-value, ""
     value reserved-request is make-client-request with 5000, "POST", "/", reserved, "body"
+    value patch-reserved is make-client-request with 5000, "PATCH", "/item", reserved, "body"
+    value put-reserved is make-client-request with 5000, "PUT", "/item", reserved, "body"
     value https-default is make-https-request with "models.example", 443, "GET", "/v1/models", empty, ""
     value https-ipv6 is make-https-request with "::1", 9443, "GET", "/v1/models", empty, ""
     value https-invalid is make-https-request with "models.example" plus newline, 443, "GET", "/", empty, ""
     value fake-host is add-field with empty, "HOST", "example.invalid"
     value https-host-override is make-https-request with "models.example", 443, "GET", "/", fake-host, ""
+    value no-pin is start-pinned-https-client with "models.example", 443, "GET", "/", empty, "", "", 1000
+    value no-address is start-https-client-at-addresses with "models.example", [], 443, "GET", "/", empty, "", "", 1000, 1024
     give (lf-in-target.is-error with nothing) and (remote-target.is-error with nothing)
         and (malformed-escape.is-error with nothing) and (escaped-target.is-ok with nothing)
         and (bad-method.is-error with nothing) and (framed-get.is-error with nothing)
+        and (framed-delete.is-error with nothing)
+        and ((patch-target.unwrap with nothing) equals ("PATCH /item HTTP/1.1" plus ending
+            plus "Host: 127.0.0.1:5000" plus ending plus "Connection: close" plus ending
+            plus "Accept-Encoding: identity" plus ending plus "Content-Length: 2" plus ending plus ending plus "é"))
+        and (nil.std.text::contains with (patch-empty.unwrap with nothing), ("Content-Length: 0" plus ending plus ending))
+        and (patch-oversize.is-error with nothing) and (patch-reserved.is-error with nothing)
+        and ((put-target.unwrap with nothing) equals ("PUT /item HTTP/1.1" plus ending
+            plus "Host: 127.0.0.1:5000" plus ending plus "Connection: close" plus ending
+            plus "Accept-Encoding: identity" plus ending plus "Content-Length: 2" plus ending plus ending plus "é"))
+        and (nil.std.text::contains with (put-empty.unwrap with nothing), ("Content-Length: 0" plus ending plus ending))
+        and (put-oversize.is-error with nothing) and (put-reserved.is-error with nothing)
+        and ((delete-target.unwrap with nothing) equals ("DELETE /v1/jobs/known-job HTTP/1.1" plus ending
+            plus "Host: 127.0.0.1:5000" plus ending plus "Connection: close" plus ending
+            plus "Accept-Encoding: identity" plus ending plus ending))
         and (bad-field-request.is-error with nothing) and (split-request.is-error with nothing)
         and (reserved-request.is-error with nothing)
-        and (https-invalid.is-error with nothing) and (https-host-override.is-error with nothing)
+        and (https-invalid.is-error with nothing) and (https-host-override.is-error with nothing) and (no-pin.is-error with nothing)
+        and (no-address.is-error with nothing)
         and (nil.std.text::contains with (https-default.unwrap with nothing), ("Host: models.example" plus (crlf with nothing)))
         and (nil.std.text::contains with (https-ipv6.unwrap with nothing), "Host: [::1]:9443")
 end paragraph
 
-transfer receives port as number, watch-port as number returns number begin paragraph
+transfer receives port as number, watch-port as number, behavior as text returns number begin paragraph
     !!! The client drives its own socket while a different listener is watched
     !!! and its event is already queued in the interpreter.
     value opened is nil.std.net::listen with "127.0.0.1", watch-port, 4
@@ -55,7 +84,8 @@ transfer receives port as number, watch-port as number returns number begin para
     repeat for index from 0 to 17
         set payload to payload plus payload
     end repeat
-    value opened-client is start-client with port, "POST", "/echo?example=1", headers, payload, 6000
+    value method is when behavior equals "put-transfer" give "PUT" otherwise give "POST" end when
+    value opened-client is start-client with port, method, "/echo?example=1", headers, payload, 6000
     when opened-client.is-error with nothing then
         say opened-client.unwrap-error with nothing
         give 33
@@ -88,7 +118,37 @@ transfer receives port as number, watch-port as number returns number begin para
     when response does not equal ("HTTP/1.1 200 OK" plus ending plus "Content-Length: 6" plus ending
         plus ending plus "édata") or client.live or (nil.std.net::is_open with client.handle) then give 37 end when
     when (poll-client with client).kind does not equal "eof" then give 38 end when
-    say "transfer"
+    say behavior
+    give 0
+end paragraph
+
+multipart-upload receives port as number, fixture as text returns number begin paragraph
+    value bytes is nil.std.io::read_regular_bytes with fixture, 640044
+    when bytes.is-error with nothing then give 46 end when
+    value ending is crlf with nothing
+    value boundary is "nil-synthetic-wire-fixture"
+    value first is "--" plus boundary plus ending
+        plus "Content-Disposition: form-data; name=" plus quote plus "file" plus quote
+        plus "; filename=" plus quote plus "fixture.wav" plus quote plus ending
+        plus "Content-Type: audio/wav" plus ending plus ending
+    value last is ending plus "--" plus boundary plus "--" plus ending
+    value body is first plus (nil.std.text::from_bytes with (bytes.unwrap with nothing)) plus last
+    value headers is add-field with (no-headers with nothing), "Content-Type", ("multipart/form-data; boundary=" plus boundary)
+    value started is start-client with port, "POST", "/v1/audio/transcriptions", headers, body, 6000
+    when started.is-error with nothing then give 47 end when
+    value client is started.unwrap with nothing
+    variable response as text is ""
+    repeat forever
+        value next is poll-client with client
+        consider next.kind
+            when "bytes" then set response to response plus next.bytes
+            when "eof" then stop repeating
+            when "pending" then evaluate sleep-ms with 2
+            otherwise give 48
+        end consider
+    end repeat
+    when response does not equal ("HTTP/1.1 204 No Content" plus ending plus ending) then give 49 end when
+    say "multipart"
     give 0
 end paragraph
 
@@ -133,13 +193,62 @@ observe-end receives behavior as text, port as number returns number begin parag
     give 0
 end paragraph
 
+tls-request receives behavior as text, port as number, trust as text returns number begin paragraph
+    value headers is add-field with (no-headers with nothing), "X-Transport-Fixture", "after-handshake"
+    value host is when behavior equals "verified-name" or behavior equals "verified-no-fallback" give "localhost"
+        otherwise when behavior equals "verified-address-reject" give "wrong.loopback.invalid"
+        otherwise give "wire.loopback.invalid" end when
+    value addresses is when behavior equals "verified-no-fallback" give ["localhost"] otherwise give ["::1", "127.0.0.1"] end when
+    value opening is when behavior equals "pinned" or behavior equals "pinned-reject"
+        give (start-pinned-https-client with "127.0.0.1", port, "POST", "/v1/test", headers, "fixture-body", trust, 4500)
+        otherwise when behavior equals "verified-name"
+            give (start-https-client-bounded with host, port, "POST", "/v1/test", headers, "fixture-body", trust, 4500, 1024)
+        otherwise
+            give (start-https-client-at-addresses with host, addresses, port, "PUT", "/v1/test", headers, "fixture-body", trust, 4500, 1024)
+        end when
+    when opening.is-error with nothing then give 50 end when
+    value client is opening.unwrap with nothing
+    variable response as text is ""
+    repeat forever
+        value polled is poll-client with client
+        consider polled.kind
+            when "bytes" then set response to response plus polled.bytes
+            when "pending" then evaluate sleep-ms with 2
+            when "eof" then begin block
+                when (behavior does not equal "pinned" and behavior does not equal "verified-name" and behavior does not equal "verified-address")
+                    or not (nil.std.text::ends-with with response, "confirmed") then give 51 end when
+                stop repeating
+            end block
+            otherwise begin block
+                value rejected is when behavior equals "pinned-reject"
+                    give (nil.std.text::contains with polled.complaint, "does not match the expected pin")
+                    otherwise when behavior equals "verified-no-fallback"
+                        give (nil.std.text::contains with polled.complaint, "could not connect")
+                    otherwise give (behavior equals "verified-address-reject") end when
+                when not rejected or response does not equal "" then
+                    say polled.complaint
+                    give 52
+                end when
+                stop repeating
+            end block
+        end consider
+    end repeat
+    when client.live or (nil.std.net::is_open with client.handle) then give 53 end when
+    say behavior
+    give 0
+end paragraph
+
 main returns number begin paragraph
     when not (validation-checks with nothing) then give 10 end when
     value behavior is nil.std.system::arg with 0
     value port is (nil.std.system::arg with 1) becomes number
-    when behavior equals "transfer" then
+    when behavior equals "transfer" or behavior equals "put-transfer" then
         value watch-port is (nil.std.system::arg with 2) becomes number
-        give transfer with port, watch-port
+        give transfer with port, watch-port, behavior
+    end when
+    when behavior equals "multipart" then give multipart-upload with port, (nil.std.system::arg with 2) end when
+    when behavior equals "pinned" or behavior equals "pinned-reject" or (nil.std.text::starts-with with behavior, "verified-") then
+        give tls-request with behavior, port, (nil.std.system::arg with 2)
     end when
     give observe-end with behavior, port
 end paragraph

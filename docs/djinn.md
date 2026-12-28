@@ -1,6 +1,6 @@
 # Package NIL Web with Djinn
 
-The package contains the Matrix HTTP modules, web assets, service manifest and
+The package contains the Matrix and Ny protocol modules, web assets, service manifest and
 scripts.
 
 Use Git, Python 3.9 or later and an x86-64 Linux host. From the project root,
