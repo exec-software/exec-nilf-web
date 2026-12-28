@@ -54,20 +54,20 @@ jobs:
           repository: exec-software/exec-nilf
           ref: ${{ env.NIL_FRAMEWORK_REVISION }}
           path: framework
+          submodules: recursive
           persist-credentials: false
       - name: Verify framework revision and prepare evidence
         timeout-minutes: 2
         run: |
           "$NIL_CI_PYTHON" - <<'PY'
-          import json, os, platform, re, subprocess
+          import json, os, platform, runpy, subprocess
           from pathlib import Path
           evidence = Path(os.environ['RUNNER_TEMP']) / 'web-build-evidence'
           evidence.mkdir()
           expected = os.environ['NIL_FRAMEWORK_REVISION']
-          assert re.fullmatch('[0-9a-f]{40}', expected), 'Framework must be pinned to a full commit SHA'
-          actual = subprocess.check_output(['git', '-C', 'framework', 'rev-parse', 'HEAD'], text=True, timeout=15).strip()
-          assert actual == expected
-          report = dict(framework_revision=actual, web_revision=subprocess.check_output(
+          driver = runpy.run_path('web/scripts/test-platform.py')
+          units = driver['verify_framework_checkout'](Path('framework'), expected)
+          report = dict(framework_revision=expected, framework_unit_count=units, web_revision=subprocess.check_output(
               ['git', '-C', 'web', 'rev-parse', 'HEAD'], text=True, timeout=15).strip(),
               system=platform.system(), machine=platform.machine(), llvm=False, native_database_providers=False)
           (evidence/'identity.json').write_text(json.dumps(report, indent=2)+'\n')

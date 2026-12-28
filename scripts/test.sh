@@ -1,9 +1,8 @@
 #!/bin/sh
 # Compile and run the test suite. The exit code is the verdict.
 #
-# NIL_SDK points at an exec-nil-framework SDK directory (the one holding
-# nilcompiler, nilinterpreter and nilstd/). It defaults to the sibling
-# checkout, which is where it is during development.
+# NIL_SDK selects an installed SDK. Otherwise sdk.sh resolves an SDK
+# in a sibling framework checkout.
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/sdk.sh"

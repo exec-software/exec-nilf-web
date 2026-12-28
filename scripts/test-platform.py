@@ -35,6 +35,23 @@ def require(good: bool, message: str):
         raise AssertionError(message)
 
 
+def verify_framework_checkout(root: Path, expected: str) -> int:
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(root), *args], text=True, timeout=30).strip()
+
+    require(bool(re.fullmatch(r"[0-9a-f]{40}", expected)), "framework revision must be a full commit SHA")
+    require(git("rev-parse", "HEAD") == expected, "framework checkout is not the pinned revision")
+    # Flat framework pins have no entries. An uninitialized source unit
+    # can leave the parent working tree clean while its directory is empty.
+    units = git("submodule", "status", "--recursive").splitlines()
+    require(not any(line.startswith(("-", "+", "U")) for line in units),
+            "NIL source units must be initialized at their pinned commits. "
+            "Run git submodule update --init --recursive in the framework checkout.")
+    require(not git("status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"),
+            "framework checkout has local changes")
+    return len(units)
+
+
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -346,12 +363,8 @@ def main() -> int:
         report.update(source_sha256=pins, tools_sha256=tools, nilstd_before=roots_before)
         if args.framework_root:
             checkout = args.framework_root.resolve(strict=True)
-            expected = args.framework_revision
-            require(bool(re.fullmatch(r"[0-9a-f]{40}", expected)), "framework revision must be a full commit SHA")
-            actual = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True, timeout=15).strip()
-            dirty = subprocess.check_output(["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=no"], text=True, timeout=15)
-            require(actual == expected and not dirty, "framework checkout is not the pinned clean revision")
-            report["framework_revision"] = actual
+            report["framework_unit_count"] = verify_framework_checkout(checkout, args.framework_revision)
+            report["framework_revision"] = args.framework_revision
         env = {key: value for key, value in os.environ.items() if not key.startswith(("NIL_", "NY_", "NILWEB_"))}
         env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", TMPDIR=str(work), TMP=str(work), TEMP=str(work))
         report["host"] = run([str(args.host_contract)], cwd=work, env=env, evidence=evidence,
@@ -405,9 +418,8 @@ def main() -> int:
         if args.framework_root:
             try:
                 checkout = args.framework_root.resolve()
-                current = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True, timeout=15).strip()
-                dirty = subprocess.check_output(["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=no"], text=True, timeout=15)
-                report["framework_unchanged"] = current == args.framework_revision and not dirty
+                units = verify_framework_checkout(checkout, args.framework_revision)
+                report["framework_unchanged"] = units == report.get("framework_unit_count")
             except Exception as error:
                 report["framework_unchanged"] = False
                 report.setdefault("integrity_errors", {})["framework_unchanged"] = type(error).__name__

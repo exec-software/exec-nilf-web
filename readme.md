@@ -15,12 +15,15 @@ APIs. The [CI workflow](.github/workflows/test.yml) pins a compatible
 [framework revision](https://github.com/exec-software/exec-nilf/tree/93515c3d4c2b6e0e7c3b870eb283fce26392d613).
 To build it from source, follow the
 [SDK build guide](https://github.com/exec-software/exec-nilf/blob/93515c3d4c2b6e0e7c3b870eb283fce26392d613/docs/getting-started/index.md)
-at that revision.
+at that revision. When building from a framework checkout, run
+`git submodule update --init --recursive` there before configuring CMake.
+The current pin has no submodules. Newer framework revisions use this step
+to fetch the source units recorded by the parent commit.
 
-The shell scripts look for `../exec-nil-framework/sdk` by default. If the
-SDK is elsewhere, set `NIL_SDK` to the directory containing `nilcompiler`,
-`nilinterpreter`, and `nilstd/`. Run these commands from this repository in
-a POSIX shell.
+The [shell scripts](scripts/sdk.sh) use `NIL_SDK` when set. Otherwise they
+look for `../exec-nilf/sdk` first and fall back to `../exec-nil-framework/sdk`.
+The SDK directory contains `nilcompiler`, `nilinterpreter` and `nilstd/`.
+Run these commands from this repository in a POSIX shell.
 
 ```sh
 ./scripts/demo.sh
@@ -111,8 +114,9 @@ profile excludes HTTP/2, automatic response compression, reverse proxying,
 and native networking.
 The [platform checks](https://github.com/exec-software/exec-nilf-web/actions/workflows/test.yml)
 exercise the interpreter on Linux, Windows, and Intel and Apple Silicon
-macOS against the pinned framework source. They cover that source build
-only.
+macOS against the pinned framework source. The
+[checkout check](docs/adr/0002-framework-checkout.md) verifies the parent
+revision and its source units. The results cover that source build only.
 
 ## Run the tests
 
