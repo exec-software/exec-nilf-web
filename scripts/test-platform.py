@@ -27,7 +27,7 @@ UNIT_CHECKS = 1177  # Includes streaming response framing and Content-Range chec
 WIRE_CHECKS = 65  # Includes route-specific POST budgets and the real first-byte deadline.
 STATIC_CHECKS = 15
 WIRE_ORACLE_CHECKS = 16
-HOST_CHECKS = {"Linux": 87, "Darwin": 87, "Windows": 90}
+HOST_CHECKS = {"Linux": 114, "Darwin": 87, "Windows": 90}
 
 
 def require(good: bool, message: str):
