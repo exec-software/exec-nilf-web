@@ -83,6 +83,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DNIL_ENABLE_LLVM=OFF \
             -DNIL_BUILD_EXPERIMENTAL_TOOLS=OFF \
             -DNILCOMPILER_SQLITE_INCLUDE_DIR=OFF -DNILCOMPILER_POSTGRESQL_INCLUDE_DIR=OFF \
+            "-DCMAKE_PROJECT_NILFramework_INCLUDE:FILEPATH=$GITHUB_WORKSPACE/web/.github/windows-compiler-stack.cmake" \
             "-DPython3_EXECUTABLE=$nil_python_executable" \
             2>&1 | tee "$RUNNER_TEMP/web-build-evidence/configure.log"
       - name: Build compiler interpreter and host contract
@@ -96,11 +97,25 @@ jobs:
         timeout-minutes: 8
         run: |
           "$NIL_CI_PYTHON" - <<'PY'
-          import os, subprocess, sys
+          import os, struct, subprocess, sys
           from pathlib import Path
           build = Path(os.environ['RUNNER_TEMP']) / 'web-framework-build'
           binary = build / 'bin' / 'Release' if os.name == 'nt' else build / 'bin'
           suffix = '.exe' if os.name == 'nt' else ''
+          if os.name == 'nt':
+              # PE32+ optional header, SizeOfStackReserve. Verify the binary
+              # itself so a future project rename cannot silently drop the hook.
+              with (binary / 'nilcompiler.exe').open('rb') as compiler:
+                  compiler.seek(60)
+                  pe = struct.unpack('<I', compiler.read(4))[0]
+                  compiler.seek(pe)
+                  header = compiler.read(24 + 80)
+              if header[:4] != b'PE\0\0' or header[24:26] != b'\x0b\x02':
+                  raise SystemExit('Expected a PE32+ Windows compiler')
+              reserve = struct.unpack_from('<Q', header, 24 + 72)[0]
+              print(f'nilcompiler Windows stack reserve: {reserve} bytes', flush=True)
+              if reserve < 8 * 1024 * 1024:
+                  raise SystemExit('The Windows compiler needs an 8 MiB stack reserve')
           command = [sys.executable, '-B', 'web/scripts/test-platform.py',
               '--compiler', str(binary / ('nilcompiler' + suffix)),
               '--interpreter', str(binary / ('nilinterpreter' + suffix)),

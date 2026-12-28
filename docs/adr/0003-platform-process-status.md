@@ -29,3 +29,20 @@ Run `python3 -B tests/test_platform_status.py`. The portable cases check
 the signed boundary and the job barrier. Windows also runs an isolated
 child that exits normally with the same bits as 0xC00000FD. The platform
 workflow runs the test before building the compiler.
+
+## Windows compiler stack
+
+[Run 52313864073](https://github.com/exec-software/exec-nilf-web/actions/runs/52313864073/job/161791142645)
+then reported `0xC00000FD` (stack overflow) while compiling the full Matrix
+suite. The test runner, compiler sources and SDK revisions were unchanged.
+The MSVC linker [reserves 1 MiB by default](https://learn.microsoft.com/en-us/cpp/build/reference/stack-stack-allocations).
+Use an 8 MiB stack reserve for this job's `nilcompiler` only. A CMake
+project include defers the link option until the target exists. This
+leaves the framework checkout clean and does not change the interpreter
+or the test inputs. The larger virtual address reservation does not
+commit the entire stack upfront.
+
+The workflow checks the linked compiler's PE32+ `SizeOfStackReserve`
+before running all 1,151 HTTP checks and the loopback contracts. A stock
+Windows SDK built from the old pin may still hit the smaller stack limit.
+Remove the include once the selected framework provides this reservation.
