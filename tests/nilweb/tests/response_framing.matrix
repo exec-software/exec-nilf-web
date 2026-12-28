@@ -1,9 +1,48 @@
 book nilweb.tests.response_framing
 
 read everything from nilweb.http.response_framing
-read crlf, field-value, has-field from nilweb.http.headers
+read parse-byte-content-range, read-byte-content-range from nilweb.http.content_range
+read add-field, crlf, field-value, has-field, no-headers from nilweb.http.headers
 read everything from nilweb.tests.harness
 read nil.std.text
+
+public run-content-range-tests returns nothing begin paragraph
+    evaluate section with title being "nilweb.http.content_range"
+    value parsed is parse-byte-content-range with "  ByTeS 03221225472-3221225475/3221225476 "
+    evaluate is-true with label being "byte Content-Range accepts case and decimal offsets above 2 GiB", actual being (parsed.is-ok with nothing)
+    when parsed.is-ok with nothing then
+        value interval is parsed.unwrap with nothing
+        evaluate is-true with label being "byte offsets are inclusive and retain the known complete length",
+            actual being interval.satisfied and interval.length-known and interval.first-byte equals 3221225472
+                and interval.last-byte equals 3221225475 and interval.complete-length equals 3221225476
+    end when
+    value unknown is parse-byte-content-range with "bytes 42-1233/*"
+    evaluate is-true with label being "a partial representation can have unknown complete length",
+        actual being (unknown.is-ok with nothing) and (unknown.unwrap with nothing).satisfied
+            and not (unknown.unwrap with nothing).length-known
+    value unsatisfied is parse-byte-content-range with "bytes */0"
+    evaluate is-true with label being "an unsatisfied range can describe an empty representation",
+        actual being (unsatisfied.is-ok with nothing) and not (unsatisfied.unwrap with nothing).satisfied
+            and (unsatisfied.unwrap with nothing).length-known and (unsatisfied.unwrap with nothing).complete-length equals 0
+    value maximum is parse-byte-content-range with "bytes 9223372036854775806-9223372036854775806/9223372036854775807"
+    evaluate is-true with label being "signed 64-bit maximum complete length remains exact",
+        actual being (maximum.is-ok with nothing) and (maximum.unwrap with nothing).complete-length equals 9223372036854775807
+    repeat for each malformed in ["", "bytes", "bytes  0-1/2", "items 0-1/2", "bytes +0-1/2", "bytes -1/2",
+        "bytes 0/2", "bytes 0-1", "bytes 0-1/", "bytes 1-0/2", "bytes 0-2/2", "bytes 0-0/0", "bytes */*",
+        "bytes 0-1/2, 0-1/2", "bytes */2/", "bytes 0-1-2/3", "bytes 0-1/ 2", "bytes 0-1/9223372036854775808",
+        "bytes 9223372036854775808-9223372036854775808/*"]
+        evaluate is-true with label being ("reject malformed byte Content-Range " plus malformed),
+            actual being ((parse-byte-content-range with malformed).is-error with nothing)
+    end repeat
+    value empty-fields is no-headers with nothing
+    value one is add-field with empty-fields, "content-range", "bytes 0-1/2"
+    value duplicate is add-field with one, "Content-Range", "bytes 0-1/2"
+    evaluate is-true with label being "a Content-Range header must appear exactly once",
+        actual being ((read-byte-content-range with empty-fields).is-error with nothing)
+            and ((read-byte-content-range with one).is-ok with nothing)
+            and ((read-byte-content-range with duplicate).is-error with nothing)
+    give nothing
+end paragraph
 
 sample-response receives body as text returns text begin paragraph
     value eol is crlf with nothing
@@ -70,6 +109,58 @@ limits-pass returns boolean begin paragraph
         when (feed-response with trailer-limit, long-field).failure does not equal "" then give no end when
     end repeat
     give (feed-response with trailer-limit, long-field).failure does not equal ""
+end paragraph
+
+large-streaming-pass returns boolean begin paragraph
+    value eol is crlf with nothing
+    value head is "HTTP/1.1 200 OK" plus eol
+    value headers is head plus "Content-Length: 3221225478" plus eol plus eol
+    value binary is "A" plus (nil.std.text::from_byte with 0) plus (nil.std.text::from_byte with 255)
+    value legacy is make-response-decoder with 536870912
+    when (feed-response with legacy, headers).failure equals "" then give no end when
+    value limit is make-streaming-response-decoder with 3221225477
+    when (feed-response with limit, headers).failure equals "" then give no end when
+
+    value fixed-large is make-streaming-response-decoder with 3221225478
+    value early is feed-response with fixed-large, headers plus binary
+    when not early.head-ready or early.complete or early.failure does not equal "" or early.body does not equal binary
+        or fixed-large.remaining does not equal 3221225475 then give no end when
+    !!! Simulate the already consumed prefix at the last four bytes. Counters
+    !!! exercise the 64-bit path without creating or sending gigabytes in CI.
+    set fixed-large.body-bytes to 3221225474
+    set fixed-large.remaining to 4
+    value done is feed-response with fixed-large, "LASTNEXT"
+    when not done.complete or done.body does not equal "LAST" or done.surplus does not equal "NEXT"
+        or fixed-large.body-bytes does not equal 3221225478 then give no end when
+
+    value chunked is head plus "Transfer-Encoding: chunked" plus eol plus eol
+    value chunks is make-streaming-response-decoder with 4294967296
+    value first is feed-response with chunks, chunked plus "C0000006" plus eol plus binary
+    when first.failure does not equal "" or first.complete or first.body does not equal binary or chunks.remaining does not equal 3221225475 then give no end when
+    when (finish-response with chunks).failure equals "" then give no end when
+    value oversized is make-streaming-response-decoder with 4294967296
+    when (feed-response with oversized, chunked plus "10000000000000000" plus eol).failure equals "" then give no end when
+    value invalid is make-streaming-response-decoder with 1099511627777
+    when (feed-response with invalid, head).failure equals "" then give no end when
+
+    value multiple is make-streaming-response-decoder with 6
+    value early-chunks is feed-response with multiple, chunked plus "3" plus eol plus binary plus eol plus "2" plus eol plus "xy" plus eol
+    when early-chunks.failure does not equal "" or early-chunks.complete or early-chunks.body does not equal (binary plus "xy") then give no end when
+    value final-chunk is feed-response with multiple, "1" plus eol plus "z" plus eol plus "0" plus eol plus eol
+    when final-chunk.failure does not equal "" or not final-chunk.complete or final-chunk.body does not equal "z" then give no end when
+
+    value extending is make-streaming-response-decoder with 1073741824
+    value ordinary is make-response-decoder with 4096
+    evaluate feed-response with extending, chunked
+    evaluate feed-response with ordinary, chunked
+    set extending.body-bytes to 1024
+    set ordinary.body-bytes to 1024
+    set extending.control-bytes to 1048576
+    set ordinary.control-bytes to 1048576
+    value tail is "1" plus eol plus "B" plus eol plus "0" plus eol plus eol
+    value allowed is feed-response with extending, tail
+    value rejected is feed-response with ordinary, tail
+    give allowed.complete and allowed.body equals "B" and rejected.failure does not equal ""
 end paragraph
 
 public run-response-framing-tests returns nothing begin paragraph
@@ -144,5 +235,7 @@ public run-response-framing-tests returns nothing begin paragraph
         actual being (rejects with head plus "Content-Length: 11" plus eol plus eol)
             and (rejects with chunked plus "B" plus eol)
             and (rejects with head plus eol plus "12345678901")
+    evaluate is-true with label being "opt-in large bodies stream using 64-bit limits and preserve ordinary bounds",
+        actual being (large-streaming-pass with nothing)
     evaluate is-true with label being "fragments, header lines, header sections and trailers are bounded", actual being (limits-pass with nothing)
 end paragraph

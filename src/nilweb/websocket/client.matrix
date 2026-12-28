@@ -1,0 +1,379 @@
+!!! An outbound RFC 6455 connection, polled from the caller's own event loop.
+!!! Plaintext is limited to numeric loopback. Secure peers use verified TLS.
+!!! No redirects, compression, subprotocols, or blocking waits.
+book nilweb.websocket.client
+
+read everything from nil.std.core
+read nil.std.datetime.std_time
+read nil.std.net.socket
+read nil.std.text
+read everything from nilweb.http.client
+read everything from nilweb.http.headers
+read nilweb.websocket.challenge
+read nilweb.websocket.framing
+read nilweb.websocket.handshake
+
+constant chunk-size as number is 65536
+constant maximum-batch-messages as number is 8
+constant maximum-batch-bytes as number is 524288
+constant header-limit as number is 16384
+constant maximum-message as number is 16777216
+constant maximum-fragments as number is 256
+constant close-timeout-ms as number is 2000
+
+public websocket-client begin record
+    field opening as http-client
+    field expected as text
+    field handle as number
+    field secure as boolean
+    field kind as text
+    field complaint as text
+    field limit as number
+    field incoming as text
+    field cursor as number
+    field fragment-opcode as number
+    field fragment-count as number
+    field fragments as text
+    field queued-messages as array of text
+    field queue-index as number
+    field outgoing as text
+    field sent as number
+    field write-blocked as boolean
+    field pong as text
+    field close-frame as text
+    field close-payload as text
+    field close-deadline as number
+    field peer-closed as boolean
+end record
+
+public websocket-event begin record
+    !!! pending, open, text, binary, closed, error, or cancelled.
+    !!! A binary message and the optional raw Close payload preserve all bytes.
+    field kind as text
+    field data as text
+    field complaint as text
+end record
+
+public start-websocket receives host as text, port as number, secure as boolean, target as text, fields as array of header-field,
+    ca-file as text, handshake-timeout-ms as number, message-limit as number returns Result of websocket-client, text begin paragraph
+    when message-limit is less than 1 or message-limit is greater than maximum-message then
+        give Result.Error holding "WebSocket message limit must be between 1 byte and 16 MiB."
+    end when
+    value nonce is nilweb.websocket.handshake::new_key with nothing
+    when nonce.is-error with nothing then give Result.Error holding (nonce.unwrap-error with nothing) end when
+    value key is nonce.unwrap with nothing
+    value expected is nilweb.websocket.challenge::websocket_accept with key
+    when expected.is-error with nothing then give Result.Error holding (expected.unwrap-error with nothing) end when
+    value opening is start-websocket-upgrade with host, port, secure, target, fields, key, ca-file, handshake-timeout-ms
+    when opening.is-error with nothing then give Result.Error holding (opening.unwrap-error with nothing) end when
+    give Result.Ok holding (build websocket-client with opening being (opening.unwrap with nothing),
+        expected being (expected.unwrap with nothing), handle being 0, secure being secure, kind being "opening", complaint being "",
+        limit being message-limit, incoming being "", cursor being 0, fragment-opcode being 0,
+        fragment-count being 0, fragments being "", queued-messages being [], queue-index being 0, outgoing being "",
+        sent being 0, write-blocked being no, pong being "",
+        close-frame being "", close-payload being "", close-deadline being 0, peer-closed being no)
+end paragraph
+
+websocket-result receives kind as text, data as text, complaint as text returns websocket-event begin paragraph
+    give build websocket-event with kind being kind, data being data, complaint being complaint
+end paragraph
+
+pending-websocket returns websocket-event begin paragraph
+    give websocket-result with "pending", "", ""
+end paragraph
+
+end-websocket receives client as websocket-client, kind as text, complaint as text returns websocket-event begin paragraph
+    when client.kind equals "opening" or client.kind equals "open" then
+        evaluate cancel-client with client.opening
+        when client.handle is greater than 0 then evaluate nil.std.net::close with client.handle end when
+        set client.handle to 0
+        set client.expected to ""
+        set client.incoming to ""
+        set client.fragments to ""
+        evaluate discard-websocket-queued-messages with client
+        set client.outgoing to ""
+        set client.sent to 0
+        set client.write-blocked to no
+        set client.pong to ""
+        set client.close-frame to ""
+        set client.kind to kind
+        set client.complaint to complaint
+    end when
+    give websocket-result with client.kind, client.close-payload, client.complaint
+end paragraph
+
+public cancel-websocket receives client as websocket-client returns nothing begin paragraph
+    evaluate end-websocket with client, "cancelled", ""
+end paragraph
+
+poll-opening receives client as websocket-client returns websocket-event begin paragraph
+    value part is poll-client with client.opening
+    when part.kind equals "pending" then give pending-websocket with nothing end when
+    when part.kind does not equal "bytes" then
+        value complaint is when part.complaint equals "" give "WebSocket closed before its handshake completed."
+            otherwise give part.complaint end when
+        give end-websocket with client, "error", complaint
+    end when
+
+    set client.incoming to client.incoming plus part.bytes
+    value ending is crlf with nothing
+    value boundary is nil.std.text::index_of with client.incoming, ending plus ending
+    when boundary is less than 0 and (the length of client.incoming) is less than header-limit then
+        give pending-websocket with nothing
+    end when
+    when boundary is less than 0 or boundary plus 4 is greater than header-limit then
+        give end-websocket with client, "error", "WebSocket handshake headers exceed 16 KiB."
+    end when
+    value validated is nilweb.websocket.handshake::validate_upgrade with
+        (nil.std.text::substring with client.incoming, 0, boundary), client.expected
+    when validated.is-error with nothing then
+        give end-websocket with client, "error", (validated.unwrap-error with nothing)
+    end when
+    value socket is take-upgraded-socket with client.opening
+    when socket.is-error with nothing then give end-websocket with client, "error", (socket.unwrap-error with nothing) end when
+    set client.handle to socket.unwrap with nothing
+    set client.kind to "open"
+    set client.expected to ""
+    set client.cursor to boundary plus 4
+    give websocket-result with "open", "", ""
+end paragraph
+
+public websocket-writable receives client as websocket-client returns boolean begin paragraph
+    give client.kind equals "open" and client.close-deadline equals 0 and client.outgoing equals "" and client.pong equals ""
+        and (the length of client.queued-messages) equals 0
+end paragraph
+
+application-frame receives client as websocket-client, binary as boolean, data as text returns Result of text, text begin paragraph
+    when (the length of data) is greater than client.limit then give Result.Error holding "WebSocket message exceeds its byte limit." end when
+    when not binary and not (nilweb.websocket.framing::valid_text with data) then
+        give Result.Error holding "WebSocket text must be valid UTF-8."
+    end when
+    value opcode is when binary give 2 otherwise give 1 end when
+    give nilweb.websocket.framing::mask_frame with opcode, data
+end paragraph
+
+public send-websocket receives client as websocket-client, binary as boolean, data as text returns Result of boolean, text begin paragraph
+    when not (websocket-writable with client) then give Result.Error holding "WebSocket is not writable." end when
+    value encoded is application-frame with client, binary, data
+    when encoded.is-error with nothing then give Result.Error holding (encoded.unwrap-error with nothing) end when
+    set client.queued-messages to [encoded.unwrap with nothing]
+    give Result.Ok holding yes
+end paragraph
+
+!!! Admit one bounded batch of independent, complete frames. Only publish the
+!!! queue after every message has passed validation and masking.
+public send-websocket-messages receives client as websocket-client, binary as boolean, messages as array of text returns Result of boolean, text begin paragraph
+    when not (websocket-writable with client) then give Result.Error holding "WebSocket is not writable." end when
+    value count is the length of messages
+    when count is less than 1 or count is greater than maximum-batch-messages then
+        give Result.Error holding "A WebSocket batch must contain 1 to 8 messages."
+    end when
+    variable remaining as number is maximum-batch-bytes
+    variable frames as array of text is []
+    repeat for each data in messages
+        when (the length of data) is greater than remaining then give Result.Error holding "WebSocket batch exceeds its 512 KiB wire limit." end when
+        value encoded is application-frame with client, binary, data
+        when encoded.is-error with nothing then give Result.Error holding (encoded.unwrap-error with nothing) end when
+        value frame is encoded.unwrap with nothing
+        set remaining to remaining minus (the length of frame)
+        when remaining is less than 0 then give Result.Error holding "WebSocket batch exceeds its 512 KiB wire limit." end when
+        append frame to frames
+    end repeat
+    set client.queued-messages to frames
+    give Result.Ok holding yes
+end paragraph
+
+!!! Keep a frame that has started and any pending controls. A TLS write can
+!!! own its chunk before it reports progress and must then retry those bytes.
+public discard-websocket-queued-messages receives client as websocket-client returns nothing begin paragraph
+    set client.queued-messages to []
+    set client.queue-index to 0
+end paragraph
+
+begin-close receives client as websocket-client, payload as text returns Result of boolean, text begin paragraph
+    value encoded is nilweb.websocket.framing::mask_frame with 8, payload
+    when encoded.is-error with nothing then give Result.Error holding (encoded.unwrap-error with nothing) end when
+    evaluate discard-websocket-queued-messages with client
+    set client.close-frame to encoded.unwrap with nothing
+    set client.pong to ""
+    set client.close-deadline to (nil.std.datetime::monotonic_milliseconds with nothing) plus close-timeout-ms
+    give Result.Ok holding yes
+end paragraph
+
+public close-websocket receives client as websocket-client returns Result of boolean, text begin paragraph
+    when client.kind does not equal "open" then give Result.Error holding "WebSocket is not open." end when
+    when client.close-deadline is greater than 0 then give Result.Ok holding yes end when
+    give begin-close with client, (nilweb.websocket.framing::normal_close_payload with nothing)
+end paragraph
+
+flush-websocket receives client as websocket-client returns Result of boolean, text begin paragraph
+    value next-kind is when client.outgoing does not equal "" give "active"
+        otherwise when client.close-frame does not equal "" give "close"
+        otherwise when client.pong does not equal "" give "pong"
+        otherwise when client.queue-index is less than (the length of client.queued-messages) give "application"
+        otherwise give "" end when
+    when next-kind equals "" then give Result.Ok holding yes end when
+    value frame is consider next-kind
+        when "active" give client.outgoing
+        when "close" give client.close-frame
+        when "pong" give client.pong
+        otherwise give (client.queued-messages at client.queue-index)
+    end consider
+    value remaining is (the length of frame) minus client.sent
+    value width is when remaining is greater than chunk-size give chunk-size otherwise give remaining end when
+    value part is nil.std.text::substring with frame, client.sent, width
+    value sent is nil.std.net::send_some with client.handle, part, 0
+    when sent.is-error with nothing then give Result.Error holding (sent.unwrap-error with nothing) end when
+    value count is sent.unwrap with nothing
+    when count is at most 0 and not client.secure then give Result.Ok holding yes end when
+
+    consider next-kind
+        when "close" then set client.close-frame to ""
+        when "pong" then set client.pong to ""
+        when "application" then begin block
+            set client.queued-messages at client.queue-index to ""
+            set client.queue-index to client.queue-index plus 1
+            when client.queue-index equals (the length of client.queued-messages) then
+                evaluate discard-websocket-queued-messages with client
+            end when
+        end block
+        otherwise begin block end block
+    end consider
+
+    set client.write-blocked to count is at most 0
+    when count equals remaining then
+        set client.outgoing to ""
+        set client.sent to 0
+    otherwise
+        set client.outgoing to frame
+        when count is greater than 0 then set client.sent to client.sent plus count end when
+    end when
+    give Result.Ok holding yes
+end paragraph
+
+deliver-message receives client as websocket-client, opcode as number, data as text returns websocket-event begin paragraph
+    when opcode equals 1 then
+        when not (nilweb.websocket.framing::valid_text with data) then
+            give end-websocket with client, "error", "WebSocket peer sent invalid UTF-8."
+        end when
+        give websocket-result with "text", data, ""
+    end when
+    give websocket-result with "binary", data, ""
+end paragraph
+
+accept-frame receives client as websocket-client, opcode as number, final as boolean, data as text returns websocket-event begin paragraph
+    when opcode equals 8 then
+        when not (nilweb.websocket.framing::close_payload_valid with data) then
+            give end-websocket with client, "error", "WebSocket peer sent an invalid Close payload."
+        end when
+        set client.close-payload to data
+        set client.peer-closed to yes
+        set client.pong to ""
+        when client.close-deadline equals 0 then
+            value closing is begin-close with client, data
+            when closing.is-error with nothing then
+                give end-websocket with client, "error", (closing.unwrap-error with nothing)
+            end when
+        end when
+        give pending-websocket with nothing
+    end when
+    when opcode equals 9 then
+        value reply is nilweb.websocket.framing::mask_frame with 10, data
+        when reply.is-error with nothing then give end-websocket with client, "error", (reply.unwrap-error with nothing) end when
+        set client.pong to reply.unwrap with nothing
+        give pending-websocket with nothing
+    end when
+    when opcode equals 10 or client.close-deadline is greater than 0 then give pending-websocket with nothing end when
+
+    when opcode does not equal 0 then
+        when client.fragment-opcode does not equal 0 then
+            give end-websocket with client, "error", "WebSocket peer interrupted a fragmented message."
+        end when
+        when final then give deliver-message with client, opcode, data end when
+        set client.fragment-opcode to opcode
+        set client.fragment-count to 1
+        set client.fragments to data
+        give pending-websocket with nothing
+    end when
+    when client.fragment-opcode equals 0 then
+        give end-websocket with client, "error", "WebSocket peer sent an unexpected continuation."
+    end when
+    when client.fragment-count is at least maximum-fragments or
+        (the length of client.fragments) plus (the length of data) is greater than client.limit then
+        give end-websocket with client, "error", "WebSocket fragmented message exceeds its limit."
+    end when
+    set client.fragment-count to client.fragment-count plus 1
+    set client.fragments to client.fragments plus data
+    when not final then give pending-websocket with nothing end when
+    value completed-opcode is client.fragment-opcode
+    value message is client.fragments
+    set client.fragment-opcode to 0
+    set client.fragment-count to 0
+    set client.fragments to ""
+    give deliver-message with client, completed-opcode, message
+end paragraph
+
+receive-websocket receives client as websocket-client returns websocket-event begin paragraph
+    consider nil.std.net::receive with client.handle, chunk-size
+        when Result.Error holding failure then give end-websocket with client, "error", failure
+        when Result.Ok holding count then begin block
+            when count equals 0 then give end-websocket with client, "error", "WebSocket peer disconnected before Close." end when
+            when count is less than 0 then give pending-websocket with nothing end when
+            value part is nil.std.net::received with nothing
+            when part.is-error with nothing then give end-websocket with client, "error", (part.unwrap-error with nothing) end when
+            when client.cursor is greater than 0 then
+                set client.incoming to nil.std.text::substring with client.incoming, client.cursor, (the length of client.incoming) minus client.cursor
+                set client.cursor to 0
+            end when
+            set client.incoming to client.incoming plus (part.unwrap with nothing)
+            give pending-websocket with nothing
+        end block
+    end consider
+end paragraph
+
+observe-buffered-frame receives client as websocket-client returns Option of websocket-event begin paragraph
+    !!! Control frames have their own 125-byte budget, even for a smaller
+    !!! application message limit.
+    value allowance is when client.limit is less than 125 give 125 otherwise give client.limit end when
+    value decoded is nilweb.websocket.framing::server_frame with client.incoming, client.cursor, allowance
+    when decoded.is-error with nothing then
+        give Option.Some holding (end-websocket with client, "error", (decoded.unwrap-error with nothing))
+    end when
+    value candidate is decoded.unwrap with nothing
+    when not (candidate.is-some with nothing) then give Option.None end when
+    value frame is candidate.unwrap with nothing
+    set client.cursor to frame.next
+    when frame.opcode is less than 8 and (the length of frame.data) is greater than client.limit then
+        give Option.Some holding (end-websocket with client, "error", "WebSocket message exceeds its byte limit.")
+    end when
+    give Option.Some holding (accept-frame with client, frame.opcode, frame.final, frame.data)
+end paragraph
+
+!!! At most one write and one read or frame per poll. The caller owns the
+!!! connection lifetime and must close or cancel it when its owner disappears.
+public poll-websocket receives client as websocket-client returns websocket-event begin paragraph
+    when client.kind equals "opening" then give poll-opening with client end when
+    when client.kind does not equal "open" then
+        give websocket-result with client.kind, client.close-payload, client.complaint
+    end when
+    when client.close-deadline is greater than 0
+        and (nil.std.datetime::monotonic_milliseconds with nothing) is at least client.close-deadline then
+        give end-websocket with client, "error", "WebSocket Close deadline expired."
+    end when
+
+    !!! An already buffered Ping or Close can claim the next frame boundary.
+    !!! A pending TLS write must be retried before attempting another read.
+    value retrying is client.write-blocked
+    value event as Option of websocket-event is when not client.peer-closed and not retrying
+        give (observe-buffered-frame with client) otherwise give Option.None end when
+    when client.kind does not equal "open" then give event.unwrap with nothing end when
+    value flushed is flush-websocket with client
+    when flushed.is-error with nothing then give end-websocket with client, "error", (flushed.unwrap-error with nothing) end when
+    when client.peer-closed then
+        when client.close-frame equals "" and client.outgoing equals "" then give end-websocket with client, "closed", "" end when
+        give pending-websocket with nothing
+    end when
+    when event.is-some with nothing then give event.unwrap with nothing end when
+    when retrying or client.write-blocked then give pending-websocket with nothing end when
+    give receive-websocket with client
+end paragraph

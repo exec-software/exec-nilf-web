@@ -24,6 +24,8 @@ public wire-frame begin record
     field complete as boolean
     field status as number
     field consumed as number
+    !!! Validated fixed-length wire size while awaiting its body, or zero.
+    field expected as number
     field message as text
     field keeping as boolean
 end record
@@ -37,7 +39,7 @@ end record
 
 frame-state receives status as number returns wire-frame begin paragraph
     give build wire-frame with complete being false, status being status,
-        consumed being 0, message being "", keeping being false
+        consumed being 0, expected being 0, message being "", keeping being false
 end paragraph
 
 public trim-ows receives input as text returns text begin paragraph
@@ -253,7 +255,7 @@ chunk-frame receives message as text, head as text, after as number,
                 when trailer-end equals 0 then
                     value normalized is head plus "Content-Length: " plus ((nil.std.text::length with s being body) becomes text)
                         plus ending plus ending plus body
-                    give build wire-frame with complete being true, status being 0, consumed being offset,
+                    give build wire-frame with complete being true, status being 0, consumed being offset, expected being 0,
                         message being normalized, keeping being keeping
                 end when
                 when not (valid-field-line with line being trailer) then give frame-state with status being 400 end when
@@ -272,6 +274,12 @@ chunk-frame receives message as text, head as text, after as number,
 end paragraph
 
 public inspect-frame receives message as text, maximum as number returns wire-frame begin paragraph
+    give inspect-fixed-frame with message, maximum, maximum
+end paragraph
+
+!!! The fixed-length body may have a separate bound. Header size and chunked
+!!! requests stay on the ordinary bound.
+public inspect-fixed-frame receives message as text, maximum as number, fixed-maximum as number returns wire-frame begin paragraph
     value ending is crlf with nothing
     value width is nil.std.text::length with s being message
     value cut is nil.std.text::index_of with s being message, needle being ending plus ending
@@ -329,7 +337,7 @@ public inspect-frame receives message as text, maximum as number returns wire-fr
             set has-length to true
             value counts is split-on with input being content, separator being ","
             repeat for each count-text in counts
-                value count is bounded-size with digits being (trim-ows with input being count-text), radix being 10, maximum being maximum
+                value count is bounded-size with digits being (trim-ows with input being count-text), radix being 10, maximum being fixed-maximum
                 when not count.valid then give frame-state with status being 400 end when
                 when count.oversized then set too-large to true end when
                 when declared is at least 0 and not (declared equals count.amount) then give frame-state with status being 400 end when
@@ -384,11 +392,14 @@ public inspect-frame receives message as text, maximum as number returns wire-fr
     end when
     when too-large then give frame-state with status being 413 end when
     when not has-length then set declared to 0 end when
-    when declared is greater than maximum minus after then give frame-state with status being 413 end when
+    when declared is greater than fixed-maximum minus after then give frame-state with status being 413 end when
     value consumed is after plus declared
-    when width is less than consumed then give frame-state with status being 0 end when
+    when width is less than consumed then
+        give build wire-frame with complete being false, status being 0, consumed being 0,
+            expected being consumed, message being "", keeping being false
+    end when
     when has-length then set normalized to normalized plus "Content-Length: " plus (declared becomes text) plus ending end when
     set normalized to normalized plus ending plus (nil.std.text::substring with s being message, start being after, length being declared)
-    give build wire-frame with complete being true, status being 0, consumed being consumed,
+    give build wire-frame with complete being true, status being 0, consumed being consumed, expected being 0,
         message being normalized, keeping being keeping
 end paragraph

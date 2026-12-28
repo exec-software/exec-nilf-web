@@ -14,6 +14,7 @@ read before-first, after-first, split-on from nilweb.text.scan
 public response-decoder begin record
     field body-limit as number
     field head-only as boolean
+    field streaming-body as boolean
     field phase as text
     field pending-line as text
     field status as number
@@ -40,17 +41,21 @@ public response-batch begin record
 end record
 
 constant maximum-body as number is 536870912
+constant maximum-streaming-body as number is 1099511627776
 constant maximum-fragment as number is 65536
 constant maximum-line as number is 8192
 constant maximum-head as number is 65536
 constant maximum-trailers as number is 16384
 constant maximum-chunk-control as number is 1048576
 
-new-decoder receives body-limit as number, head-only as boolean returns response-decoder begin paragraph
-    value valid is body-limit is at least 0 and body-limit is at most maximum-body
+new-decoder receives body-limit as number, head-only as boolean, streaming-body as boolean returns response-decoder begin paragraph
+    value ceiling is when streaming-body give maximum-streaming-body otherwise give maximum-body end when
+    value valid is body-limit is at least 0 and body-limit is at most ceiling
     value phase is when valid give "status" otherwise give "failed" end when
-    value failure is when valid give "" otherwise give "HTTP response body limit must be between 0 and 512 MiB." end when
-    give build response-decoder with body-limit being body-limit, head-only being head-only,
+    value detail is when streaming-body give "HTTP streaming response body limit must be between 0 and 1 TiB."
+        otherwise give "HTTP response body limit must be between 0 and 512 MiB." end when
+    value failure is when valid give "" otherwise give detail end when
+    give build response-decoder with body-limit being body-limit, head-only being head-only, streaming-body being streaming-body,
         phase being phase, pending-line being "", status being 0, candidate-status being 0,
         version being "", fields being [], head-bytes being 0, interim-heads being 0,
         control-bytes being 0, trailer-bytes being 0, body-bytes being 0, remaining being 0, failure being failure
@@ -59,12 +64,19 @@ end paragraph
 !!! One response to a request that can carry a body. Upgrades and successful
 !!! CONNECT tunnels are outside this decoder's contract.
 public make-response-decoder receives body-limit as number returns response-decoder begin paragraph
-    give new-decoder with body-limit, no
+    give new-decoder with body-limit, no, no
+end paragraph
+
+!!! For consumers that forward each returned fragment instead of accumulating
+!!! the body. The nonnegative total byte limit may be as large as 1 TiB.
+!!! Fragment, line, header and trailer limits are the same as the regular decoder.
+public make-streaming-response-decoder receives body-limit as number returns response-decoder begin paragraph
+    give new-decoder with body-limit, no, yes
 end paragraph
 
 !!! A response to HEAD has no body even when its fields describe one.
 public make-head-response-decoder returns response-decoder begin paragraph
-    give new-decoder with 0, yes
+    give new-decoder with 0, yes, no
 end paragraph
 
 line-read begin record
@@ -204,9 +216,18 @@ read-header-line receives decoder as response-decoder, line as text returns text
     give ""
 end paragraph
 
+chunk-control-failure receives decoder as response-decoder returns text begin paragraph
+    !!! Only successfully decoded body bytes earn additional framing room.
+    value allowed is maximum-chunk-control plus (when decoder.streaming-body give (decoder.body-bytes over 64) otherwise give 0 end when)
+    when decoder.control-bytes is at most allowed then give "" end when
+    give when decoder.streaming-body give "HTTP streaming response exceeds its chunk framing budget."
+        otherwise give "HTTP response chunk framing exceeds 1 MiB." end when
+end paragraph
+
 read-chunk-line receives decoder as response-decoder, line as text returns text begin paragraph
     set decoder.control-bytes to decoder.control-bytes plus (the length of line) plus 2
-    when decoder.control-bytes is greater than maximum-chunk-control then give "HTTP response chunk framing exceeds 1 MiB." end when
+    value control-error is chunk-control-failure with decoder
+    when control-error does not equal "" then give control-error end when
     when decoder.phase equals "trailers" then
         set decoder.trailer-bytes to decoder.trailer-bytes plus (the length of line) plus 2
         when decoder.trailer-bytes is greater than maximum-trailers then give "HTTP response trailers exceed 16 KiB." end when
@@ -276,6 +297,7 @@ public feed-response receives decoder as response-decoder, fragment as text retu
     value prior-status is decoder.status
     variable offset as number is 0
     variable body-pieces as array of text is []
+    variable stream-output as text is ""
     repeat while offset is less than width and decoder.phase does not equal "done"
         value phase is decoder.phase
         when phase equals "status" or phase equals "fields" or phase equals "chunk-size" or phase equals "trailers" then
@@ -298,9 +320,8 @@ public feed-response receives decoder as response-decoder, fragment as text retu
                     set offset to offset plus 1
                     set decoder.remaining to decoder.remaining minus 1
                     set decoder.control-bytes to decoder.control-bytes plus 1
-                    when decoder.control-bytes is greater than maximum-chunk-control then
-                        give fail-response with decoder, "HTTP response chunk framing exceeds 1 MiB."
-                    end when
+                    value control-error is chunk-control-failure with decoder
+                    when control-error does not equal "" then give fail-response with decoder, control-error end when
                     when decoder.remaining equals 0 then set decoder.phase to "chunk-size" end when
                 end block
                 otherwise begin block
@@ -315,7 +336,14 @@ public feed-response receives decoder as response-decoder, fragment as text retu
                     when amount is greater than decoder.body-limit minus decoder.body-bytes then
                         give fail-response with decoder, "HTTP response exceeds its body limit."
                     end when
-                    append (nil.std.text::substring with fragment, offset, amount) to body-pieces
+                    value piece is nil.std.text::substring with fragment, offset, amount
+                    when decoder.streaming-body then
+                        !!! Manual-memory interpreters retain array cells. Keep streaming output
+                        !!! in text and limit concatenation to this one 64 KiB input fragment.
+                        set stream-output to stream-output plus piece
+                    otherwise
+                        append piece to body-pieces
+                    end when
                     set offset to offset plus amount
                     set decoder.body-bytes to decoder.body-bytes plus amount
                     when phase does not equal "until-close" then
@@ -333,8 +361,9 @@ public feed-response receives decoder as response-decoder, fragment as text retu
             end consider
         end when
     end repeat
+    value body is when decoder.streaming-body give stream-output otherwise give (join-output with body-pieces) end when
     give batch-for with decoder, (prior-status equals 0 and decoder.status is greater than 0),
-        (join-output with body-pieces), (nil.std.text::substring with fragment, offset, width minus offset)
+        body, (nil.std.text::substring with fragment, offset, width minus offset)
 end paragraph
 
 public finish-response receives decoder as response-decoder returns response-batch begin paragraph

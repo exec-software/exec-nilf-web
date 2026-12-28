@@ -1,0 +1,82 @@
+!!! Disposable pinned HTTPS fixture for the TLS-aware HTTP engine.
+book nilweb.tests.tls_server
+
+read everything from nil.std.core
+read nil.std.datetime.std_time
+read nil.std.io.file
+read nil.std.system.std_sys
+read nil.std.text
+read everything from nilweb.http.request
+read everything from nilweb.http.response
+read everything from nilweb.server.engine
+
+constant stream-size as number is 4194307
+
+delivery begin record
+    field handle as number
+    field receipt as number
+end record
+
+fragment returns text begin paragraph
+    variable bytes as text is "0123456789ABCDEF"
+    repeat for turn from 0 to 12
+        set bytes to bytes plus bytes
+    end repeat
+    give bytes
+end paragraph
+
+main returns number begin paragraph
+    value port is (nil.std.system::arg with 0) becomes number
+    value cert is (nil.std.io::read_text with (nil.std.system::arg with 1)).unwrap-or with ""
+    value key as text is (nil.std.io::read_text with (nil.std.system::arg with 2)).unwrap-or with ""
+    value server is start-tls-engine with "127.0.0.1", port, 16, cert, key
+    when not server.live then
+        say server.complaint
+        give 3
+    end when
+    value chunk is fragment with nothing
+    variable pending as array of delivery is []
+    variable stopping as boolean is no
+    value deadline is (nil.std.datetime::monotonic_milliseconds with nothing) plus 22000
+    repeat while (nil.std.datetime::monotonic_milliseconds with nothing) is less than deadline
+        value interval is when stopping give 30 otherwise give 12000 end when
+        value ready is pump with server, interval
+        when ready.found then
+            value request is parse-request with ready.request
+            when request.target equals "/must-stay-encrypted" then
+                evaluate stop-engine with server
+                give 8
+            end when
+            when request.target equals "/stream" then
+                value response is make-response with 200, "application/octet-stream", ""
+                value receipt is begin-stream-reply with server, ready.handle, response, request.verb, stream-size, ready.keep-alive
+                when receipt equals 0 then give 9 end when
+                when (stream-reply-budget with server, ready.handle, receipt) is at least 0 then
+                    append (build delivery with handle being ready.handle, receipt being receipt) to pending
+                end when
+            otherwise
+                value body is request.target
+                value answer is text-response with body
+                evaluate reply with server, ready.handle, (render-response with answer, request.verb), ready.keep-alive
+                when request.target equals "/shutdown" then set stopping to yes end when
+            end when
+        end when
+        variable remaining as array of delivery is []
+        repeat for each current in pending
+            value budget is stream-reply-budget with server, current.handle, current.receipt
+            when budget is less than 0 then continue repeating end when
+            when budget is greater than 0 then
+                value piece is nil.std.text::substring with chunk, 0, budget
+                when not (write-stream-reply with server, current.handle, current.receipt, piece) then give 10 end when
+            end when
+            append current to remaining
+        end repeat
+        set pending to remaining
+        when stopping and server.open-count equals 0 then
+            evaluate stop-engine with server
+            give 0
+        end when
+    end repeat
+    evaluate stop-engine with server
+    give 4
+end paragraph

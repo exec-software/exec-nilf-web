@@ -23,8 +23,8 @@ import sys
 import time
 
 REPO = Path(__file__).resolve().parents[1]
-UNIT_CHECKS = 1151  # Includes 16 response framing and 7 event stream checks.
-WIRE_CHECKS = 38  # Includes the real first-byte deadline check.
+UNIT_CHECKS = 1177  # Includes streaming response framing and Content-Range checks.
+WIRE_CHECKS = 65  # Includes route-specific POST budgets and the real first-byte deadline.
 STATIC_CHECKS = 15
 WIRE_ORACLE_CHECKS = 16
 HOST_CHECKS = {"Linux": 87, "Darwin": 87, "Windows": 90}
@@ -62,7 +62,7 @@ def tree_pin(root: Path) -> dict[str, str]:
 
 
 def source_pin() -> dict[str, str]:
-    sources = sorted((REPO / "src").rglob("*.matrix"))
+    sources = [path for path in (REPO / "src").rglob("*") if path.suffix in (".matrix", ".ny")]
     sources += [path for path in (REPO / "tests").rglob("*")
                 if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"]
     sources += [REPO / "scripts/test-http-wire.py", Path(__file__).resolve()]

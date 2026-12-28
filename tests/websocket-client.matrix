@@ -1,0 +1,152 @@
+book nilweb.websocket.wire-client
+
+read everything from nil.std.core
+read nil.std.datetime.std_time
+read nil.std.system.std_sys
+read nil.std.text
+read nil.std.threading
+read everything from nilweb.http.headers
+read everything from nilweb.websocket.client
+
+public main returns number begin paragraph
+    value mode is nil.std.system::arg with 0
+    value host is nil.std.system::arg with 1
+    value port is (nil.std.system::arg with 2) becomes number
+    value ca-file is nil.std.system::arg with 3
+    value secure is mode equals "wss" or mode equals "untrusted" or mode equals "wrong-name"
+    value short-timeout is mode equals "timeout"
+    value limit is when mode equals "large" give 32 otherwise give 131072 end when
+    value timeout is when short-timeout give 150 otherwise give 3000 end when
+    value fields is add-field with (no-headers with nothing), "X-Fixture", "private"
+    value opened is start-websocket with host, port, secure, "/audio?model=fixture%20v1", fields, ca-file, timeout, limit
+    when mode equals "policy" then
+        value shadow is add-field with fields, "Sec-WebSocket-Protocol", "override"
+        value redirected is start-websocket with "127.0.0.1", port, no, "//example.test/", fields, "", 500, 1024
+        value reserved is start-websocket with "127.0.0.1", port, no, "/", shadow, "", 500, 1024
+        when (opened.is-error with nothing) and (redirected.is-error with nothing) and (reserved.is-error with nothing) then
+            say mode
+            give 0
+        end when
+        give 1
+    end when
+    when opened.is-error with nothing then
+        say opened.unwrap-error with nothing
+        give 2
+    end when
+    value socket is opened.unwrap with nothing
+    when mode equals "cancel-opening" then
+        evaluate cancel-websocket with socket
+        value outcome is poll-websocket with socket
+        when outcome.kind does not equal "cancelled" then give 3 end when
+        say mode
+        give 0
+    end when
+    value deadline is (nil.std.datetime::monotonic_milliseconds with nothing) plus 6500
+    variable open-count as number is 0
+    variable sent-binary as boolean is no
+    variable text-count as number is 0
+    variable binary-count as number is 0
+    repeat while (nil.std.datetime::monotonic_milliseconds with nothing) is less than deadline
+        value event is poll-websocket with socket
+        when event.kind equals "open" then
+            set open-count to open-count plus 1
+            when mode equals "local-close" or mode equals "close-timeout" then
+                value closing is close-websocket with socket
+                when (closing.is-error with nothing) or (websocket-writable with socket) then give 4 end when
+            end when
+            when mode equals "exchange" or mode equals "wss" then
+                value queued is send-websocket with socket, no, "first"
+                when queued.is-error with nothing then give 5 end when
+                value backpressure is send-websocket with socket, no, "unwanted"
+                when not (backpressure.is-error with nothing) then give 6 end when
+            end when
+        end when
+        when (mode equals "exchange" or mode equals "wss") and open-count equals 1 and not sent-binary
+            and (websocket-writable with socket) then
+            variable data as text is "é"
+            repeat for index from 0 to 16 set data to data plus data end repeat
+            value queued is send-websocket with socket, yes, data
+            when queued.is-error with nothing then give 7 end when
+            set sent-binary to yes
+        end when
+        when event.kind equals "text" then
+            when event.data does not equal "aé🎵" then give 8 end when
+            set text-count to text-count plus 1
+        end when
+        when event.kind equals "binary" then
+            value raw is nil.std.text::to_bytes with event.data
+            when (the length of raw) does not equal 3 or (nil.std.text::byte_at with event.data, 0) does not equal 0
+                or (nil.std.text::byte_at with event.data, 1) does not equal 255
+                or (nil.std.text::byte_at with event.data, 2) does not equal 65 then give 9 end when
+            set binary-count to binary-count plus 1
+        end when
+        when event.kind equals "closed" then
+            when open-count does not equal 1 then give 10 end when
+            when mode equals "exchange" or mode equals "wss" then
+                when text-count does not equal 1 or binary-count does not equal 1 or not sent-binary then give 11 end when
+                when (the length of event.data) does not equal 4 then give 12 end when
+            end when
+            when mode does not equal "local-close" and mode does not equal "exchange" and mode does not equal "wss" then give 13 end when
+            say mode
+            give 0
+        end when
+        when event.kind equals "error" then
+            value previous is event.complaint
+            value ended is poll-websocket with socket
+            when ended.kind does not equal "error" or ended.complaint does not equal previous then give 14 end when
+            when mode equals "bad-accept" and open-count equals 0 and (nil.std.text::contains with previous, "acceptance") then
+                say mode
+                give 0
+            end when
+            when mode equals "bad-status" and open-count equals 0 and (nil.std.text::contains with previous, "switch protocols") then
+                say mode
+                give 0
+            end when
+            when mode equals "bad-headers" and open-count equals 0 and (nil.std.text::contains with previous, "negotiation") then
+                say mode
+                give 0
+            end when
+            when mode equals "oversized-headers" and open-count equals 0 and (nil.std.text::contains with previous, "16 KiB") then
+                say mode
+                give 0
+            end when
+            when mode equals "timeout" and open-count equals 0 and (nil.std.text::contains with previous, "deadline") then
+                say mode
+                give 0
+            end when
+            when mode equals "large" and open-count equals 1 and (nil.std.text::contains with previous, "byte limit") then
+                say mode
+                give 0
+            end when
+            when mode equals "bad-text" and open-count equals 1 and (nil.std.text::contains with previous, "UTF-8") then
+                say mode
+                give 0
+            end when
+            when mode equals "bad-close" and open-count equals 1 and (nil.std.text::contains with previous, "Close payload") then
+                say mode
+                give 0
+            end when
+            when mode equals "masked" and open-count equals 1 and (nil.std.text::contains with previous, "unmasked") then
+                say mode
+                give 0
+            end when
+            when mode equals "continuation" and open-count equals 1 and (nil.std.text::contains with previous, "continuation") then
+                say mode
+                give 0
+            end when
+            when mode equals "close-timeout" and open-count equals 1 and (nil.std.text::contains with previous, "Close deadline") then
+                say mode
+                give 0
+            end when
+            when (mode equals "untrusted" or mode equals "wrong-name") and open-count equals 0 then
+                say mode
+                give 0
+            end when
+            say previous
+            give 15
+        end when
+        evaluate sleep-ms with 2
+    end repeat
+    evaluate cancel-websocket with socket
+    give 16
+end paragraph

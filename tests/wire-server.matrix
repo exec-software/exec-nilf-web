@@ -16,12 +16,27 @@ main returns number begin paragraph
         otherwise give 2
     end consider
     variable server is start-engine with host being "127.0.0.1", port being port, limit being 32
-    when not server.live then give 3 end when
+    when not server.live or not (allow-large-post with server, "/large-post", 3145728) then give 3 end when
+    when not (allow-large-post with server, "/other-large-post", 2621440)
+        or not (allow-large-post with server, "/other-large-post", 2097152) then give 3 end when
+    when not (allow-large-post-segment with server, "/items/", "/save", 4194304)
+        or not (allow-large-post-segment with server, "/items/", "/copy", 2621440)
+        or not (allow-large-post-segment with server, "/items/", "/save", 2097152)
+        or not (allow-large-post with server, "/items/fixed/save", 1572864)
+        or not (allow-large-post-segment with server, "/uploads/", "", 2097152)
+        or server.large-request-maximum does not equal 3145728 then give 4 end when
+    when (allow-large-post-segment with server, "/items", "/save", 2097152)
+        or (allow-large-post-segment with server, "/items/", "save", 2097152)
+        or (allow-large-post-segment with server, "/items/", "/save?x", 2097152)
+        or (allow-large-post-segment with server, "/items/%2f/", "/save", 2097152)
+        or (allow-large-post-segment with server, "/items/", "/save", 1048576)
+        or (allow-large-post-segment with server, "/items/", "/save", 33554433) then give 5 end when
     value started is now in milliseconds
     variable running as boolean is true
     repeat while running and ((now in milliseconds) minus started) is less than 90000
         value ready is pump with server being server, timeout being 10
         when ready.found then
+            when allow-large-post-segment with server, "/items/", "/save", 3145728 then give 6 end when
             value request is parse-request with raw being ready.request
             value ending is crlf with nothing
             variable body as text is request.target plus "|" plus request.body
