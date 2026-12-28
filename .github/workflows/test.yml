@@ -72,6 +72,8 @@ jobs:
               system=platform.system(), machine=platform.machine(), llvm=False, native_database_providers=False)
           (evidence/'identity.json').write_text(json.dumps(report, indent=2)+'\n')
           PY
+      - name: Check platform process status reporting
+        run: '"$NIL_CI_PYTHON" -B web/tests/test_platform_status.py'
       - name: Configure focused Release build
         timeout-minutes: 8
         run: |

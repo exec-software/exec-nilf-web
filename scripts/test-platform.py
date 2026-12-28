@@ -165,6 +165,17 @@ def drain(check, seconds: float) -> bool:
     return True
 
 
+# Windows reports unsigned DWORD exit codes. Python 3.12 passes SystemExit
+# through a signed C long, so forward the same bits as a signed 32-bit value.
+# The child cannot start until the parent has assigned us to its job.
+WINDOWS_BOOTSTRAP = (
+    "import subprocess,sys; "
+    "go=sys.stdin.buffer.read(1); "
+    "code=subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL) if go==b'G' else 125; "
+    "sys.exit(code if code < 0x80000000 else code - 0x100000000)"
+)
+
+
 def run(command: list[str], *, cwd: Path, env: dict[str, str], evidence: Path,
         label: str, timeout: int) -> dict:
     started = time.monotonic()
@@ -181,10 +192,7 @@ def run(command: list[str], *, cwd: Path, env: dict[str, str], evidence: Path,
                 # Isolated bootstrap cannot spawn the actual command until its
                 # inherited job has been assigned. It waits for that command so
                 # Popen's exit status remains the command's status on Windows.
-                bootstrap = ("import subprocess,sys; "
-                    "go=sys.stdin.buffer.read(1); "
-                    "sys.exit(subprocess.call(sys.argv[1:],stdin=subprocess.DEVNULL) if go==b'G' else 125)")
-                process = subprocess.Popen([sys.executable, "-I", "-S", "-c", bootstrap, *command],
+                process = subprocess.Popen([sys.executable, "-I", "-S", "-c", WINDOWS_BOOTSTRAP, *command],
                     cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr)
                 row["pid"] = process.pid
                 job.assign(process)
@@ -257,7 +265,9 @@ def run(command: list[str], *, cwd: Path, env: dict[str, str], evidence: Path,
     if problem:
         raise problem
     require(row["cleanup_verified"], label + " process cleanup could not be verified")
-    require(row.get("exit_code") == 0, label + " failed; see preserved logs")
+    code = row["exit_code"]
+    status = f"{code} (0x{code:08X})" if os.name == "nt" else str(code)
+    require(code == 0, f"{label} failed with exit code {status}. See preserved logs.")
     return row
 
 
