@@ -1,3 +1,6 @@
 build/
 *.nil
 *.hot*.so
+
+__pycache__/
+*.pyc
