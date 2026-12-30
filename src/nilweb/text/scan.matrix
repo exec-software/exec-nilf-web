@@ -72,6 +72,13 @@ end paragraph
 !!! framework does: paths, query keys and cookie names are all compared exactly.
 
 public same-folded receives left as text, right as text returns boolean begin paragraph
+    !!! ASCII folding preserves byte length. Most field lookups can stop here.
+    when left equals right then
+        give true
+    end when
+    when (the length of left) does not equal (the length of right) then
+        give false
+    end when
     give (nil.std.text::to_lower with s being left) equals (nil.std.text::to_lower with s being right)
 end paragraph
 

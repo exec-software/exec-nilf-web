@@ -7,8 +7,9 @@
 # One connection at a time: there are no threads in the language to hand a
 # connection to. Fine for development and behind a proxy; see the README.
 set -e
-SDK="${NIL_SDK:-$(cd "$(dirname "$0")/../../exec-nil-framework/sdk" && pwd)}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/sdk.sh"
+SDK="$(nilweb_sdk "$ROOT")"
 if [ -d "$SDK/nilstd/src" ]; then
     STDLIB="$SDK/nilstd/src"
 else

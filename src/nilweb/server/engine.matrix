@@ -30,12 +30,17 @@
 book nilweb.server.engine
 
 read nil.std.core
+read monotonic-milliseconds from nil.std.datetime
 read nil.std.net.socket
 read nil.std.text
 read nil.std.text.string_utils
 read everything from nilweb.text.scan
 read everything from nilweb.http.headers
 read everything from nilweb.http.framing
+read request-method, body-is-suppressed from nilweb.http.method
+read is-unreserved-byte from nilweb.http.uri
+read status-forbids-body from nilweb.http.status
+read http-response, render-response-head from nilweb.http.response
 
 
 !!! How long a connection may sit idle before it is closed.
@@ -52,11 +57,16 @@ constant between-requests-limit-ms as number is 30000
 !!! the pieces come. Without it, a client that sends one byte a second holds a
 !!! slot indefinitely -- which is what slowloris is.
 constant request-deadline-ms as number is 20000
+constant tls-handshake-deadline-ms as number is 5000
+constant tls-shutdown-deadline-ms as number is 2000
 
 !!! The most one wire request may be, header and body together. Framing
 !!! rejects an oversized declaration before waiting for its body. One socket
 !!! read of bounded pipeline surplus is retained separately.
 constant request-limit as number is 1048576
+constant large-request-limit as number is 33554432
+constant large-request-fragments as number is 65536
+constant post-segment-limit as number is 256
 
 !!! One read per pass. Large enough that an ordinary request arrives whole.
 constant chunk-size as number is 65536
@@ -66,16 +76,27 @@ constant chunk-size as number is 65536
 !!! whatever it has accumulated, so a long-lived client cannot pin a slot for
 !!! the life of the process.
 constant keep-alive-limit as number is 1000
+constant maximum-reply-delay-ms as number is 35000
 
 
 public connection begin record
     field handle as number
+    !!! Empty for an open HTTP stream. TLS handshakes and close-notify have
+    !!! their own monotonic deadlines and cannot enter the HTTP framer.
+    field tls-phase as text
+    field tls-deadline as number
     !!! Request bytes read so far, waiting to be framed.
     field gathered as text
+    field request-fragments as array of text
+    field request-received as number
+    field request-expected as number
     !!! Response bytes not yet accepted by the socket.
     field outgoing as text
     !!! How much of `outgoing` has gone.
     field sent as number
+    !!! Unqueued body bytes of a fixed-length stream. -1 means no stream.
+    field stream-remaining as number
+    field stream-receipt as number
     !!! Requests completed on this connection.
     field served as number
     field live as boolean
@@ -87,6 +108,7 @@ public connection begin record
     field touched-at as number
     field input-closed as boolean
     field serving as boolean
+    field reply-deadline as number
     !!! Captured at accept, because by the time a response is logged the
     !!! socket may be closed and getpeername would fail. For the log only:
     !!! an address is not an identity, and behind a proxy it is the proxy's.
@@ -94,9 +116,17 @@ public connection begin record
 end record
 
 
+large-post-route begin record
+    field prefix as text
+    !!! Empty for an exact wire prefix. Segment routes end with a literal space.
+    field suffix as text
+    field maximum as number
+end record
+
 public engine begin record
     field listener as number
     field live as boolean
+    field secure as boolean
     field complaint as text
     field connections as array of connection
     field open-count as number
@@ -104,6 +134,9 @@ public engine begin record
     field served-total as number
     field rejected-total as number
     field connection-limit as number
+    field large-post-routes as array of large-post-route
+    field large-request-maximum as number
+    field large-request-reserved as number
 end record
 
 
@@ -134,13 +167,24 @@ end paragraph
 !!! hold more than it has memory for.
 
 public start-engine receives host as text, port as number, limit as number returns engine begin paragraph
-    variable connections as array of connection is []
     value opened is nil.std.net::listen with host being host, port being port, backlog being 512
+    give start-with-listener with opened, limit, no
+end paragraph
+
+public start-tls-engine receives host as text, port as number, limit as number, certificate-chain-pem as text,
+    private-key-pem as text returns engine begin paragraph
+    value opened is nil.std.net::listen_tls with host, port, 512, certificate-chain-pem, private-key-pem
+    give start-with-listener with opened, limit, yes
+end paragraph
+
+start-with-listener receives opened as Result of number, text, limit as number, secure as boolean returns engine begin paragraph
+    value connections as array of connection is []
     consider opened
         when Result.Error holding why then
-            give build engine with listener being 0, live being false, complaint being why,
+            give build engine with listener being 0, live being false, secure being secure, complaint being why,
                 connections being connections, open-count being 0, accepted-total being 0,
-                served-total being 0, rejected-total being 0, connection-limit being limit
+                served-total being 0, rejected-total being 0, connection-limit being limit,
+                large-post-routes being [], large-request-maximum being request-limit, large-request-reserved being 0
         when Result.Ok holding handle then begin block
             !!! The listener does not block: poll has already said a connection
             !!! is pending, and a blocking accept that then found none --
@@ -148,16 +192,64 @@ public start-engine receives host as text, port as number, limit as number retur
             !!! behalf of one socket.
             evaluate nil.std.net::set_blocking with handle being handle, blocking being false
             evaluate nil.std.net::watch with handle being handle, flags being nil.std.net::ready_readable
-            give build engine with listener being handle, live being true, complaint being "",
+            give build engine with listener being handle, live being true, secure being secure, complaint being "",
                 connections being connections, open-count being 0, accepted-total being 0,
-                served-total being 0, rejected-total being 0, connection-limit being limit
+                served-total being 0, rejected-total being 0, connection-limit being limit,
+                large-post-routes being [], large-request-maximum being request-limit, large-request-reserved being 0
         end block
         otherwise
-            give build engine with listener being 0, live being false,
+            give build engine with listener being 0, live being false, secure being secure,
                 complaint being "the port could not be bound", connections being connections,
                 open-count being 0, accepted-total being 0, served-total being 0,
-                rejected-total being 0, connection-limit being limit
+                rejected-total being 0, connection-limit being limit,
+                large-post-routes being [], large-request-maximum being request-limit, large-request-reserved being 0
     end consider
+end paragraph
+
+
+!!! Set the fixed-length wire limit for an exact POST target before accepting
+!!! clients. Other methods, targets and chunked requests keep the ordinary cap.
+!!! Partial large requests share a budget of twice the largest configured limit.
+public allow-large-post receives server as engine, target as text, maximum as number returns boolean begin paragraph
+    when (the length of target) is less than 1
+        or (the length of target) is greater than 4096 or not (nil.std.text::starts_with with target, "/") then give no end when
+    repeat for offset from 0 to (the length of target)
+        value octet is nil.std.text::byte_at with target, offset
+        when octet is at most 32 or octet is at least 127 or octet equals 35 then give no end when
+    end repeat
+    give register-large-post with server, "POST " plus target plus " ", "", maximum
+end paragraph
+
+!!! Match a single raw identifier between literal path components. A blank
+!!! suffix places the identifier at the end of the target. Never decode a URI
+!!! or match a query when deciding whether to enlarge a request budget.
+public allow-large-post-segment receives server as engine, prefix as text, suffix as text, maximum as number returns boolean begin paragraph
+    when (the length of prefix) plus (the length of suffix) is at least 4096
+        or not (nil.std.text::starts_with with prefix, "/") or not (nil.std.text::ends_with with prefix, "/")
+        or (suffix does not equal "" and not (nil.std.text::starts_with with suffix, "/")) then give no end when
+    value example is prefix plus "x" plus suffix
+    when (nil.std.text::index_of with example, "//") is at least 0 then give no end when
+    repeat for offset from 0 to (the length of example)
+        value octet is nil.std.text::byte_at with example, offset
+        when octet does not equal 47 and octet does not equal 58 and not (is-unreserved-byte with octet) then give no end when
+    end repeat
+    give register-large-post with server, "POST " plus prefix, suffix plus " ", maximum
+end paragraph
+
+register-large-post receives server as engine, prefix as text, suffix as text, maximum as number returns boolean begin paragraph
+    when not server.live or server.accepted-total is greater than 0 or maximum is at most request-limit
+        or maximum is greater than large-request-limit then give no end when
+    variable routes as array of large-post-route is []
+    variable largest is maximum
+    repeat for each row in server.large-post-routes
+        when row.prefix equals prefix and row.suffix equals suffix then continue repeating end when
+        append row to routes
+        when row.maximum is greater than largest then set largest to row.maximum end when
+    end repeat
+    append (build large-post-route with prefix being prefix, suffix being suffix, maximum being maximum) to routes
+    set server.large-post-routes to routes
+    set server.large-request-maximum to largest
+    give yes
 end paragraph
 
 
@@ -166,7 +258,7 @@ end paragraph
 !!! a stray server rather than failing to start.
 
 public share-port receives server as engine returns boolean begin paragraph
-    when not server.live then
+    when not server.live or server.secure then
         give false
     end when
     value outcome is nil.std.net::set_reuse_port with handle being server.listener, enabled being true
@@ -178,11 +270,8 @@ end paragraph
 
 
 public stop-engine receives server as engine returns nothing begin paragraph
-    repeat for each held in server.connections
-        when held.live then
-            evaluate nil.std.net::unwatch with handle being held.handle
-            evaluate nil.std.net::close with handle being held.handle
-        end when
+    repeat for slot from 0 to (the length of server.connections)
+        evaluate drop with server, slot
     end repeat
     when server.live then
         evaluate nil.std.net::unwatch with handle being server.listener
@@ -215,7 +304,8 @@ public pump receives server as engine, timeout as number returns pumped begin pa
         give already
     end when
 
-    value counted is nil.std.net::wait with timeout_milliseconds being timeout
+    value delay is when stream-needs-bytes with server give 0 otherwise give timeout end when
+    value counted is nil.std.net::wait with timeout_milliseconds being (transport-wait with server, delay)
     consider counted
         when Result.Error holding why then begin block
             set server.complaint to why
@@ -244,6 +334,80 @@ public pump receives server as engine, timeout as number returns pumped begin pa
     give first-framed with server being server
 end paragraph
 
+transport-wait receives server as engine, timeout as number returns number begin paragraph
+    when timeout equals 0 then give timeout end when
+    value present is monotonic-milliseconds with nothing
+    variable chosen is timeout
+    repeat for each held in server.connections
+        when not held.live then continue repeating end when
+        value cutoff is when held.tls-phase does not equal "" give held.tls-deadline
+            otherwise when held.serving give held.reply-deadline otherwise give 0 end when
+        when cutoff equals 0 then continue repeating end when
+        value remaining is cutoff minus present
+        when remaining is at most 0 then give 0 end when
+        when chosen is less than 0 or remaining is less than chosen then set chosen to remaining end when
+    end repeat
+    give chosen
+end paragraph
+
+watch-connection receives server as engine, slot as number, fallback as number returns nothing begin paragraph
+    value held is server.connections at slot
+    variable flags is fallback
+    when server.secure then
+        value interest is nil.std.net::tls_interest with held.handle
+        when interest.is-error with nothing then
+            evaluate drop with server, slot
+            give nothing
+        end when
+        when (interest.unwrap with nothing) is greater than 0 then set flags to interest.unwrap with nothing end when
+    end when
+    value selected is nil.std.net::watch with held.handle, flags
+    when server.secure and selected.is-error with nothing then evaluate drop with server, slot end when
+    give nothing
+end paragraph
+
+advance-tls receives server as engine, slot as number returns nothing begin paragraph
+    value held is server.connections at slot
+    when (monotonic-milliseconds with nothing) is at least held.tls-deadline then
+        evaluate drop with server, slot
+        give nothing
+    end when
+    value negotiating is held.tls-phase equals "handshake"
+    value progress is when negotiating give (nil.std.net::poll_tls with held.handle)
+        otherwise give (nil.std.net::shutdown_tls with held.handle) end when
+    when progress.is-error with nothing then
+        evaluate drop with server, slot
+        give nothing
+    end when
+    when (progress.unwrap with nothing) equals 0 then
+        evaluate watch-connection with server, slot, nil.std.net::ready_readable
+        give nothing
+    end when
+    when not negotiating then
+        evaluate drop with server, slot
+        give nothing
+    end when
+    value present is now in milliseconds
+    set held.tls-phase to ""
+    set held.tls-deadline to 0
+    set held.started-at to present
+    set held.touched-at to present
+    !!! The final handshake read may already have pulled in application data.
+    evaluate pull-incoming with server, slot
+    give nothing
+end paragraph
+
+finish-transport receives server as engine, slot as number returns nothing begin paragraph
+    when not server.secure then
+        evaluate drop with server, slot
+        give nothing
+    end when
+    value held is server.connections at slot
+    set held.tls-phase to "shutdown"
+    set held.tls-deadline to (monotonic-milliseconds with nothing) plus tls-shutdown-deadline-ms
+    evaluate advance-tls with server, slot
+    give nothing
+end paragraph
 
 act-on receives server as engine, ready as number returns nothing begin paragraph
     value handle is nil.std.net::ready_handle with packed being ready
@@ -254,9 +418,23 @@ act-on receives server as engine, ready as number returns nothing begin paragrap
 
     value slot is slot-of with server being server, handle being handle
     when slot is less than 0 then
-        !!! Readiness for a connection this engine no longer tracks. Unwatch
-        !!! rather than guess: the handle may since have been reissued.
-        evaluate nil.std.net::unwatch with handle being handle
+        !!! The VM polls all registrations. Another engine or an application
+        !!! client owns this handle and will observe its readiness on its pass.
+        !!! This engine unwatches only its own handles when it drops them.
+        give nothing
+    end when
+
+    when server.secure then
+        value held is server.connections at slot
+        !!! OpenSSL can need a read to finish an earlier write, or a write
+        !!! to finish an earlier read. The watch follows its direction; the
+        !!! connection state chooses which operation to retry.
+        when held.tls-phase does not equal "" then evaluate advance-tls with server, slot
+        otherwise when (nil.std.text::length with held.outgoing) is greater than held.sent then
+            evaluate push-outgoing with server, slot
+        otherwise when not held.input-closed and not held.serving then
+            evaluate pull-incoming with server, slot
+        end when
         give nothing
     end when
 
@@ -324,20 +502,24 @@ admit receives server as engine, client as number returns nothing begin paragrap
     !!! them.
     evaluate nil.std.net::set_blocking with handle being client, blocking being false
     evaluate nil.std.net::set_no_delay with handle being client, enabled being true
-    evaluate nil.std.net::watch with handle being client, flags being nil.std.net::ready_readable
-
     value now-at is now in milliseconds
+    value tls-phase is when server.secure give "handshake" otherwise give "" end when
+    value tls-deadline is when server.secure give ((monotonic-milliseconds with nothing) plus tls-handshake-deadline-ms)
+        otherwise give 0 end when
     value free-slot is dead-slot-of with server being server
-    value fresh is build connection with handle being client, gathered being "", outgoing being "",
-        sent being 0, served being 0, live being true, keeping being true,
+    value fresh is build connection with handle being client, tls-phase being tls-phase, tls-deadline being tls-deadline, gathered being "",
+        request-fragments being [], request-received being 0, request-expected being 0, outgoing being "",
+        sent being 0, stream-remaining being -1, stream-receipt being 0, served being 0, live being true, keeping being true,
         started-at being now-at, touched-at being now-at,
-        input-closed being false, serving being false, peer being (peer-of with handle being client)
+        input-closed being false, serving being false, reply-deadline being 0, peer being (peer-of with handle being client)
     when free-slot is at least 0 then
         set server.connections at free-slot to fresh
     otherwise
         append fresh to server.connections
     end when
     set server.open-count to server.open-count plus 1
+    value slot is when free-slot is at least 0 give free-slot otherwise give ((the length of server.connections) minus 1) end when
+    evaluate watch-connection with server, slot, nil.std.net::ready_readable
     give nothing
 end paragraph
 
@@ -350,7 +532,8 @@ pull-incoming receives server as engine, slot as number returns nothing begin pa
 
     !!! A readiness batch can contain both flags. Do not receive more input
     !!! after a writable event left a response partially sent.
-    when (nil.std.text::length with s being held.outgoing) is greater than held.sent then give nothing end when
+    when held.stream-remaining is at least 0
+        or (nil.std.text::length with s being held.outgoing) is greater than held.sent then give nothing end when
 
     value counted is nil.std.net::receive with handle being held.handle, maximum_bytes being chunk-size
     consider counted
@@ -363,6 +546,7 @@ pull-incoming receives server as engine, slot as number returns nothing begin pa
             !!! that stopped mid-send. Not a close, and dropping the
             !!! connection here is the bug this distinction exists to prevent.
             when amount is less than 0 then
+                when server.secure then evaluate watch-connection with server, slot, nil.std.net::ready_readable end when
                 give nothing
             end when
             when amount equals 0 then
@@ -372,7 +556,10 @@ pull-incoming receives server as engine, slot as number returns nothing begin pa
             value arrived is nil.std.net::received with nothing
             consider arrived
                 when Result.Ok holding piece then
-                    evaluate absorb with server being server, slot being slot, piece being piece
+                    begin block
+                        when server.secure then evaluate watch-connection with server, slot, nil.std.net::ready_readable end when
+                        when (server.connections at slot).live then evaluate absorb with server, slot, piece end when
+                    end block
                 otherwise
                     evaluate drop with server being server, slot being slot
             end consider
@@ -389,19 +576,47 @@ finish-input receives server as engine, slot as number returns nothing begin par
     set held.input-closed to true
     evaluate nil.std.net::unwatch with handle being held.handle
     when (nil.std.text::length with s being held.outgoing) is greater than held.sent then
-        evaluate nil.std.net::watch with handle being held.handle, flags being nil.std.net::ready_writable
+        evaluate watch-connection with server, slot, nil.std.net::ready_writable
     end when
-    when held.gathered equals "" and not held.serving
+    when held.gathered equals "" and not held.serving and held.stream-remaining is less than 0
         and (nil.std.text::length with s being held.outgoing) equals held.sent then
-        evaluate drop with server being server, slot being slot
+        evaluate finish-transport with server, slot
     end when
     give nothing
 end paragraph
 
+combine-fragments receives pieces as array of text, first as number, after as number returns text begin paragraph
+    when after equals first then give "" end when
+    when after equals first plus 1 then give pieces at first end when
+    value middle is first plus ((after minus first) over 2)
+    give (combine-fragments with pieces, first, middle) plus (combine-fragments with pieces, middle, after)
+end paragraph
+
+release-request-fragments receives server as engine, held as connection returns nothing begin paragraph
+    set server.large-request-reserved to server.large-request-reserved minus held.request-expected
+    set held.request-fragments to []
+    set held.request-received to 0
+    set held.request-expected to 0
+end paragraph
+
 absorb receives server as engine, slot as number, piece as text returns nothing begin paragraph
     value held is server.connections at slot
-    value whole is held.gathered plus piece
     value now-at is now in milliseconds
+    when held.request-expected is greater than 0 then
+        when (the length of held.request-fragments) is at least large-request-fragments then
+            evaluate reject-frame with server, slot, 413
+            give nothing
+        end when
+        append piece to held.request-fragments
+        set held.request-received to held.request-received plus (the length of piece)
+        set held.touched-at to now-at
+        when held.request-received is at least held.request-expected then
+            set held.gathered to held.gathered plus (combine-fragments with held.request-fragments, 0, (the length of held.request-fragments))
+            evaluate release-request-fragments with server, held
+        end when
+        give nothing
+    end when
+    value whole is held.gathered plus piece
     !!! One additional read may contain the next request. Bound that surplus
     !!! independently; the pure framer applies request-limit to this request.
     when (nil.std.text::length with s being whole) is greater than request-limit plus chunk-size then
@@ -414,16 +629,58 @@ absorb receives server as engine, slot as number, piece as text returns nothing 
     give nothing
 end paragraph
 
+matches-post-segment receives row as large-post-route, gathered as text returns boolean begin paragraph
+    value first is the length of row.prefix
+    variable after is first
+    repeat while after is less than (the length of gathered)
+        value octet is nil.std.text::byte_at with gathered, after
+        when octet equals 47 or octet equals 32 then stop repeating end when
+        when after minus first is at least post-segment-limit
+            or (octet does not equal 58 and not (is-unreserved-byte with octet)) then give no end when
+        set after to after plus 1
+    end repeat
+    value width is the length of row.suffix
+    !!! Include the trailing space in the match, omit "POST " and that space
+    !!! when applying the 4096-byte target limit.
+    when first equals after or after plus width is greater than (the length of gathered)
+        or after plus width is greater than 4102 then give no end when
+    value segment is nil.std.text::substring with gathered, first, after minus first
+    when segment equals "." or segment equals ".." then give no end when
+    give (nil.std.text::substring with gathered, after, width) equals row.suffix
+end paragraph
+
+fixed-request-maximum receives server as engine, gathered as text returns number begin paragraph
+    variable matched as number is 0
+    repeat for each row in server.large-post-routes
+        when not (nil.std.text::starts_with with gathered, row.prefix) then continue repeating end when
+        !!! An exact route always takes precedence. Use the tighter budget
+        !!! if two segment templates describe the same request target.
+        when row.suffix equals "" then give row.maximum end when
+        when (matched equals 0 or row.maximum is less than matched) and (matches-post-segment with row, gathered) then
+            set matched to row.maximum
+        end when
+    end repeat
+    when matched is greater than 0 then give matched end when
+    give request-limit
+end paragraph
+
 !!! --- Consume exactly one frame. Dispatch waits for the previous response;
 !!! the remaining bytes retain their arrival time and survive response writes.
 first-framed receives server as engine returns pumped begin paragraph
     variable index as number is 0
     repeat while index is less than the length of server.connections
         value held is server.connections at index
-        value waiting is held.live and not held.serving
+        value waiting is held.live and held.tls-phase equals "" and not held.serving and held.stream-remaining is less than 0
             and (nil.std.text::length with s being held.outgoing) equals held.sent
+            and (held.request-expected equals 0 or held.input-closed)
         when waiting and not (held.gathered equals "") then
-            value framed is inspect-frame with message being held.gathered, maximum being request-limit
+            when held.request-expected is greater than 0 then
+                evaluate finish-transport with server, index
+                set index to index plus 1
+                continue repeating
+            end when
+            value maximum is fixed-request-maximum with server, held.gathered
+            value framed is inspect-fixed-frame with held.gathered, request-limit, maximum
             when framed.status is greater than 0 then
                 evaluate reject-frame with server being server, slot being index, status being framed.status
             end when
@@ -434,12 +691,24 @@ first-framed receives server as engine returns pumped begin paragraph
                 !!! Conservatively retain the first buffered byte time for
                 !!! surplus; only an empty-buffer absorb starts a new deadline.
                 set held.serving to true
+                set held.reply-deadline to 0
+                !!! Keep the TLS stream idle while the application owns this
+                !!! request. Its response can start without a suspended read.
+                when server.secure then evaluate nil.std.net::unwatch with held.handle end when
                 give build pumped with found being true, handle being held.handle,
                     request being framed.message, keep-alive being framed.keeping,
                     peer being held.peer
             end when
             when framed.status equals 0 and not framed.complete and held.input-closed then
-                evaluate drop with server being server, slot being index
+                evaluate finish-transport with server, index
+            otherwise when framed.expected is greater than request-limit then
+                when server.large-request-reserved plus framed.expected is greater than server.large-request-maximum times 2 then
+                    evaluate reject-frame with server, index, 503
+                otherwise
+                    set held.request-expected to framed.expected
+                    set held.request-received to the length of held.gathered
+                    set server.large-request-reserved to server.large-request-reserved plus framed.expected
+                end when
             end when
         end when
         set index to index plus 1
@@ -454,12 +723,14 @@ reject-frame receives server as engine, slot as number, status as number returns
         case 413 then stop switching with "Content Too Large"
         case 417 then stop switching with "Expectation Failed"
         case 501 then stop switching with "Not Implemented"
+        case 503 then stop switching with "Service Unavailable"
         case 505 then stop switching with "HTTP Version Not Supported"
         otherwise stop switching with "Bad Request"
     end switch
     value ending is crlf with nothing
     value response is "HTTP/1.1 " plus (status becomes text) plus " " plus reason plus ending
         plus "Content-Length: 0" plus ending plus "Connection: close" plus ending plus ending
+    evaluate release-request-fragments with server, held
     set held.gathered to ""
     set held.serving to false
     set server.rejected-total to server.rejected-total plus 1
@@ -471,8 +742,30 @@ reject-frame receives server as engine, slot as number, status as number returns
         evaluate push-outgoing with server being server, slot being slot
         give nothing
     end when
-    evaluate reply with server being server, handle being held.handle, response being response, keep-open being false
+    evaluate start-reply with server, slot, response, no
     give nothing
+end paragraph
+
+!!! --- Reserve a bounded interval for an application that will reply later.
+!!! Park this socket while the application owns the request. Reading may
+!!! suspend a TLS operation that would interfere with the response write.
+!!! The bounded deadline releases the socket if the application never replies.
+
+public defer-reply receives server as engine, handle as number, maximum-delay as number returns boolean begin paragraph
+    when maximum-delay is less than 1 or maximum-delay is greater than maximum-reply-delay-ms then give no end when
+    value slot is slot-of with server, handle
+    when slot is less than 0 then give no end when
+    value held is server.connections at slot
+    when not held.serving or held.reply-deadline does not equal 0 then give no end when
+    set held.reply-deadline to (monotonic-milliseconds with nothing) plus maximum-delay
+    evaluate nil.std.net::unwatch with handle
+    give yes
+end paragraph
+
+public awaiting-reply receives server as engine, handle as number returns boolean begin paragraph
+    value slot is slot-of with server, handle
+    when slot is less than 0 then give no end when
+    give (server.connections at slot).serving
 end paragraph
 
 !!! --- Answer a request and either keep the connection or close it.
@@ -483,9 +776,90 @@ end paragraph
 public reply receives server as engine, handle as number, response as text, keep-open as boolean
     returns nothing begin paragraph
     value slot is slot-of with server being server, handle being handle
-    when slot is less than 0 then
-        give nothing
+    when slot is less than 0 then give nothing end when
+    value held is server.connections at slot
+    when not held.serving then give nothing end when
+    evaluate start-reply with server, slot, response, keep-open
+    give nothing
+end paragraph
+
+!!! Start one fixed-length reply for a request returned by pump. The application
+!!! owns the source. Supply only the body bytes requested by stream-reply-budget.
+!!! Returns a receipt for this reply, or zero on refusal. HEAD accepts the
+!!! representation length but never requests the body.
+public begin-stream-reply receives server as engine, handle as number, response as http-response,
+    verb as request-method, body-bytes as number, keep-open as boolean returns number begin paragraph
+    value slot is slot-of with server, handle
+    when slot is less than 0 or body-bytes is less than 0 or response.body does not equal "" then give 0 end when
+    when response.code is less than 200 or response.code is greater than 599 then give 0 end when
+    when body-bytes is greater than 0 and (status-forbids-body with response.code) then give 0 end when
+    value held is server.connections at slot
+    when not held.serving or held.stream-remaining is at least 0 then give 0 end when
+    variable fields is remove-field with (remove-field with response.fields, "Transfer-Encoding"), "Trailer"
+    set fields to remove-field with fields, "Content-Length"
+    value keeping is keep-open and held.served plus 1 is less than keep-alive-limit
+    set fields to set-field with fields, "Connection", (when keeping give "keep-alive" otherwise give "close" end when)
+    value head is build http-response with code being response.code, fields being fields, body being ""
+    value receipt is server.served-total plus 1
+    when body-bytes is greater than 0 and not (body-is-suppressed with verb) then
+        set held.stream-remaining to body-bytes
+        set held.stream-receipt to receipt
     end when
+    evaluate start-reply with server, slot, (render-response-head with head, body-bytes), keeping
+    give receipt
+end paragraph
+
+!!! A positive budget is available only after the previous bytes drain. Zero
+!!! means wait for the socket. -1 means the producer can release its source.
+public stream-reply-budget receives server as engine, handle as number, receipt as number returns number begin paragraph
+    value slot is slot-of with server, handle
+    when slot is less than 0 then give -1 end when
+    value held is server.connections at slot
+    when held.stream-receipt does not equal receipt then give -1 end when
+    give stream-budget with held
+end paragraph
+
+stream-budget receives held as connection returns number begin paragraph
+    when not held.live or held.stream-remaining is less than 0 then give -1 end when
+    when (nil.std.text::length with held.outgoing) is greater than held.sent then give 0 end when
+    give when held.stream-remaining is less than chunk-size give held.stream-remaining otherwise give chunk-size end when
+end paragraph
+
+stream-needs-bytes receives server as engine returns boolean begin paragraph
+    repeat for each held in server.connections
+        when (stream-budget with held) is greater than 0 then give yes end when
+    end repeat
+    give no
+end paragraph
+
+!!! Reject empty, oversized, or premature writes without accepting any bytes.
+!!! A producer that cannot fill its declared representation must abort.
+public write-stream-reply receives server as engine, handle as number, receipt as number, fragment as text returns boolean begin paragraph
+    value slot is slot-of with server, handle
+    when slot is less than 0 then give no end when
+    value held is server.connections at slot
+    when held.stream-receipt does not equal receipt then give no end when
+    value length is nil.std.text::length with fragment
+    when length is less than 1 or length is greater than (stream-budget with held) then give no end when
+    set held.outgoing to fragment
+    set held.sent to 0
+    set held.stream-remaining to held.stream-remaining minus length
+    evaluate push-outgoing with server, slot
+    give yes
+end paragraph
+
+!!! A truncated fixed-length reply cannot share the socket with another response.
+public abort-stream-reply receives server as engine, handle as number, receipt as number returns nothing begin paragraph
+    value slot is slot-of with server, handle
+    when slot is less than 0 then give nothing end when
+    value held is server.connections at slot
+    when held.stream-remaining is at least 0 and held.stream-receipt equals receipt then
+        evaluate drop with server, slot
+    end when
+    give nothing
+end paragraph
+
+start-reply receives server as engine, slot as number, response as text, keep-open as boolean returns nothing begin paragraph
     value held is server.connections at slot
     value now-at is now in milliseconds
     value more-allowed is held.served plus 1 is less than keep-alive-limit
@@ -527,13 +901,21 @@ push-outgoing receives server as engine, slot as number returns nothing begin pa
             value now-sent is held.sent plus moved
             value now-at is now in milliseconds
             set held.sent to now-sent
-            set held.touched-at to now-at
+            when moved is greater than 0 then set held.touched-at to now-at end when
             when now-sent is less than width then
                 !!! More to go. Watch for writability so the next pass carries
                 !!! on, rather than spinning on a socket that is full.
-                evaluate nil.std.net::watch with handle being held.handle,
-                    flags being nil.std.net::ready_writable
+                evaluate watch-connection with server, slot, nil.std.net::ready_writable
                 give nothing
+            end when
+            when held.stream-remaining is greater than 0 then
+                set held.outgoing to ""
+                set held.sent to 0
+                evaluate nil.std.net::unwatch with handle being held.handle
+                give nothing
+            end when
+            when held.stream-remaining equals 0 then
+                set held.stream-remaining to -1
             end when
             evaluate finish-response with server being server, slot being slot
         end block
@@ -546,7 +928,7 @@ end paragraph
 finish-response receives server as engine, slot as number returns nothing begin paragraph
     value held is server.connections at slot
     when not held.keeping or (held.input-closed and held.gathered equals "") then
-        evaluate drop with server being server, slot being slot
+        evaluate finish-transport with server, slot
         give nothing
     end when
     set held.outgoing to ""
@@ -554,7 +936,7 @@ finish-response receives server as engine, slot as number returns nothing begin 
     !!! Do not reset started-at: a partial pipelined request may already have
     !!! waited while the preceding response was being drained.
     when not held.input-closed then
-        evaluate nil.std.net::watch with handle being held.handle, flags being nil.std.net::ready_readable
+        evaluate watch-connection with server, slot, nil.std.net::ready_readable
     end when
     give nothing
 end paragraph
@@ -567,10 +949,11 @@ drop receives server as engine, slot as number returns nothing begin paragraph
     end when
     evaluate nil.std.net::unwatch with handle being held.handle
     evaluate nil.std.net::close with handle being held.handle
-    set server.connections at slot to build connection with handle being 0, gathered being "",
-        outgoing being "", sent being 0, served being 0, live being false, keeping being false,
+    evaluate release-request-fragments with server, held
+    set server.connections at slot to build connection with handle being 0, tls-phase being "", tls-deadline being 0, gathered being "",
+        request-fragments being [], request-received being 0, request-expected being 0, outgoing being "", sent being 0, stream-remaining being -1, stream-receipt being 0, served being 0, live being false, keeping being false,
         started-at being 0, touched-at being 0,
-        input-closed being true, serving being false, peer being ""
+        input-closed being true, serving being false, reply-deadline being 0, peer being ""
     set server.open-count to server.open-count minus 1
     give nothing
 end paragraph
@@ -585,6 +968,7 @@ end paragraph
 
 public sweep-idle receives server as engine returns number begin paragraph
     value now-at is now in milliseconds
+    value present is monotonic-milliseconds with nothing
     variable closed as number is 0
     variable index as number is 0
     repeat while index is less than the length of server.connections
@@ -598,7 +982,11 @@ public sweep-idle receives server as engine returns number begin paragraph
             value over-deadline is mid-request and arriving-for is greater than request-deadline-ms
             value over-between is held.served is greater than 0 and held.gathered equals ""
                 and quiet-for is greater than between-requests-limit-ms
-            when over-first or over-deadline or over-between then
+            value expired is when held.tls-phase does not equal "" give present is at least held.tls-deadline
+                otherwise when held.serving and held.reply-deadline is greater than 0 give present is at least held.reply-deadline
+                otherwise when held.stream-remaining is at least 0 give quiet-for is greater than between-requests-limit-ms
+                otherwise give over-first or over-deadline or over-between end when
+            when expired then
                 evaluate drop with server being server, slot being index
                 set closed to closed plus 1
             end when

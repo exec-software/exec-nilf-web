@@ -1,0 +1,93 @@
+book nilweb.websocket.batch-client
+
+read everything from nil.std.core
+read nil.std.datetime.std_time
+read nil.std.system.std_sys
+read nil.std.text
+read nil.std.threading
+read everything from nilweb.http.headers
+read everything from nilweb.websocket.client
+
+large-frame returns text begin paragraph
+    variable data as text is "é"
+    repeat for index from 0 to 16 set data to data plus data end repeat
+    give data
+end paragraph
+
+reject-invalid-batches receives socket as websocket-client returns boolean begin paragraph
+    value empty is send-websocket-messages with socket, no, []
+    value excessive is send-websocket-messages with socket, no, ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    value large is large-frame with nothing
+    value oversized is send-websocket-messages with socket, yes, ["would-leak", (large plus "!")]
+    value combined is send-websocket-messages with socket, yes, [large, large, large, large]
+    value invalid is send-websocket-messages with socket, no, ["would-leak", (nil.std.text::from_byte with 255)]
+    give empty.is-error with nothing and excessive.is-error with nothing and oversized.is-error with nothing
+        and combined.is-error with nothing and invalid.is-error with nothing and (websocket-writable with socket)
+        and (nil.std.text::contains with (oversized.unwrap-error with nothing), "message exceeds")
+        and (nil.std.text::contains with (combined.unwrap-error with nothing), "512 KiB")
+        and (nil.std.text::contains with (invalid.unwrap-error with nothing), "UTF-8")
+end paragraph
+
+public main returns number begin paragraph
+    value mode is nil.std.system::arg with 0
+    value host is nil.std.system::arg with 1
+    value port is (nil.std.system::arg with 2) becomes number
+    value trust is nil.std.system::arg with 3
+    value secure is mode equals "batch-tls"
+    value fields is add-field with (no-headers with nothing), "X-Fixture", "private"
+    value opened is start-websocket with host, port, secure, "/audio?model=fixture%20v1", fields, trust, 3000, 131072
+    when opened.is-error with nothing then say opened.unwrap-error with nothing give 1 end when
+    value socket is opened.unwrap with nothing
+    value deadline is (nil.std.datetime::monotonic_milliseconds with nothing) plus 6500
+    value exchange is mode equals "batch" or mode equals "batch-tls"
+    variable next-wave as boolean is no
+    repeat while (nil.std.datetime::monotonic_milliseconds with nothing) is less than deadline
+        value event is poll-websocket with socket
+        when event.kind equals "open" then
+            when mode equals "batch-reject" then
+                when not (reject-invalid-batches with socket) then give 2 end when
+                when (send-websocket with socket, no, "only-admitted").is-error with nothing then give 3 end when
+            otherwise when mode equals "batch-close" or mode equals "batch-cancel" then
+                when (send-websocket-messages with socket, no, ["discard one", "discard two"]).is-error with nothing then give 4 end when
+                when mode equals "batch-cancel" then
+                    evaluate cancel-websocket with socket
+                    when (poll-websocket with socket).kind does not equal "cancelled" then give 5 end when
+                    say mode
+                    give 0
+                end when
+                when (close-websocket with socket).is-error with nothing then give 6 end when
+            otherwise when mode equals "batch-discard" then
+                when (send-websocket-messages with socket, yes, [(large-frame with nothing), "discard one", "discard two"]).is-error with nothing then give 7 end when
+                value started is poll-websocket with socket
+                when started.kind equals "error" or socket.sent is at most 0 or socket.sent is greater than 65536 then give 8 end when
+                evaluate discard-websocket-queued-messages with socket
+                when websocket-writable with socket then give 9 end when
+            otherwise when mode equals "batch-control" or mode equals "batch-peer-close" then
+                when (send-websocket-messages with socket, yes, ["lead", (large-frame with nothing), "tail"]).is-error with nothing then give 10 end when
+                evaluate poll-websocket with socket
+                !!! Let the loopback peer send its control after reading the lead.
+                evaluate sleep-ms with 50
+            otherwise when exchange then
+                when (send-websocket-messages with socket, no, ["one", "", "三", "four", "five", "six", "seven", "eight"]).is-error with nothing then give 11 end when
+                when (send-websocket-messages with socket, no, ["extra batch"]).is-ok with nothing
+                    or (send-websocket with socket, no, "extra single").is-ok with nothing then give 12 end when
+            end when
+        end when
+        when (exchange or mode equals "batch-discard") and not next-wave and (websocket-writable with socket) then
+            value raw is (nil.std.text::from_byte with 0) plus (nil.std.text::from_byte with 255) plus "A"
+            value queued is when exchange give (send-websocket-messages with socket, yes, [(large-frame with nothing), raw])
+                otherwise give (send-websocket with socket, no, "fresh") end when
+            when queued.is-error with nothing then give 13 end when
+            set next-wave to yes
+        end when
+        when event.kind equals "closed" then
+            when (exchange or mode equals "batch-discard") and not next-wave then give 14 end when
+            say mode
+            give 0
+        end when
+        when event.kind equals "error" then say event.complaint give 15 end when
+        evaluate sleep-ms with 2
+    end repeat
+    evaluate cancel-websocket with socket
+    give 16
+end paragraph

@@ -1,0 +1,67 @@
+!!! Two HTTP engines with independent ownership of one VM's socket readiness.
+book nilweb.tests.shared_readiness
+
+read everything from nil.std.core
+read nil.std.datetime.std_time
+read nil.std.net.tls_identity
+read nil.std.system.std_sys
+read request-method from nilweb.http.method
+read everything from nilweb.http.request
+read everything from nilweb.http.response
+read everything from nilweb.server.engine
+
+respond-pumped receives server as engine, delivery as pumped, name as text returns text begin paragraph
+    when not delivery.found then give "" end when
+    value request is parse-request with delivery.request
+    value answer is text-response with (name plus request.target)
+    evaluate reply with server, delivery.handle, (render-response with answer, request.verb), no
+    give request.target
+end paragraph
+
+main returns number begin paragraph
+    value plain-port is (nil.std.system::arg with 0) becomes number
+    value tls-port is (nil.std.system::arg with 1) becomes number
+    value identity is (nil.std.net::make_self_signed_server_identity with "NIL Web Synthetic Host", 1).unwrap with nothing
+    value plain is start-engine with "127.0.0.1", plain-port, 8
+    variable tls is start-tls-engine with "127.0.0.1", tls-port, 8, identity.certificate-pem, identity.private-key-pem
+    when not plain.live or not tls.live then give 2 end when
+    say identity.certificate-pin
+    variable exit-code as number is 3
+    variable held-handle as number is 0
+    variable reply-at as number is 0
+    value deadline is (nil.std.datetime::monotonic_milliseconds with nothing) plus 22000
+    repeat while (nil.std.datetime::monotonic_milliseconds with nothing) is less than deadline
+        value received is pump with plain, 20
+        value action is when received.found give (parse-request with received.request).target otherwise give "" end when
+        when action equals "/stop-tls" then evaluate stop-engine with tls end when
+        when action equals "/restart-tls" then
+            set tls to start-tls-engine with "127.0.0.1", tls-port, 8, identity.certificate-pem, identity.private-key-pem
+            when not tls.live then give 4 end when
+        end when
+        evaluate respond-pumped with plain, received, "plain"
+        when action equals "/end" then
+            set exit-code to 0
+            stop repeating
+        end when
+        value secure is pump with tls, 0
+        value target is when secure.found give (parse-request with secure.request).target otherwise give "" end when
+        when target equals "/hold" then
+            when not (defer-reply with tls, secure.handle, 300) then give 5 end when
+            set held-handle to secure.handle
+            set reply-at to (nil.std.datetime::monotonic_milliseconds with nothing) plus 180
+        otherwise when target equals "/expire" then
+            when not (defer-reply with tls, secure.handle, 100) then give 6 end when
+        otherwise
+            evaluate respond-pumped with tls, secure, "tls"
+        end when
+        when held-handle is greater than 0 and (nil.std.datetime::monotonic_milliseconds with nothing) is at least reply-at then
+            when not (awaiting-reply with tls, held-handle) then give 7 end when
+            value answer is text-response with "tls/hold"
+            evaluate reply with tls, held-handle, (render-response with answer, request-method.Get), no
+            set held-handle to 0
+        end when
+    end repeat
+    evaluate stop-engine with tls
+    evaluate stop-engine with plain
+    give exit-code
+end paragraph

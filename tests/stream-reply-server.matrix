@@ -1,0 +1,105 @@
+!!! Disposable HTTP fixture for fixed-length replies supplied in bounded fragments.
+book nilweb.tests.stream_reply_server
+
+read everything from nil.std.core
+read nil.std.system.environment
+read nil.std.text
+read everything from nilweb.http.request
+read everything from nilweb.http.response
+read everything from nilweb.server.engine
+
+constant full-width as number is 41943043
+
+source begin record
+    field handle as number
+    field receipt as number
+    field sent as number
+    field mode as text
+end record
+
+make-fragment returns text begin paragraph
+    variable body as text is (nil.std.text::from_byte with 0) plus (nil.std.text::from_byte with 255) plus "NIL-42"
+    repeat for turn from 0 to 13
+        set body to body plus body
+    end repeat
+    give body
+end paragraph
+
+main returns number begin paragraph
+    value setting is nil.std.system::get_environment_variable with "NILWEB_STREAM_PORT"
+    when setting.is-none with nothing then give 2 end when
+    value server is start-engine with "127.0.0.1", ((setting.unwrap with nothing) becomes number), 16
+    when not server.live then give 3 end when
+    value fragment is make-fragment with nothing
+    value started is now in milliseconds
+    variable running as boolean is yes
+    variable offered as array of source is []
+    variable closed-early as number is 0
+    variable stale-receipts as number is 0
+    repeat while running and ((now in milliseconds) minus started) is less than 20000
+        value ready is pump with server, 10
+        when ready.found then
+            value request is parse-request with ready.request
+            when request.target equals "/stream" or request.target equals "/short" or request.target equals "/empty" then
+                value status is when request.target equals "/short" give 200 otherwise give 206 end when
+                value width is when request.target equals "/empty" give 0 otherwise give full-width end when
+                value bare is make-response with status, "application/octet-stream", ""
+                value with-conflict is with-header with (with-header with bare, "Content-Length", "1"), "Transfer-Encoding", "chunked"
+                value receipt is begin-stream-reply with server, ready.handle, with-conflict, request.verb, width, ready.keep-alive
+                when receipt equals 0 then give 4 end when
+                repeat for each earlier in offered
+                    when earlier.handle equals ready.handle then
+                        when (stream-reply-budget with server, ready.handle, earlier.receipt) does not equal -1 then give 5 end when
+                        when write-stream-reply with server, ready.handle, earlier.receipt, "old" then give 6 end when
+                        evaluate abort-stream-reply with server, ready.handle, earlier.receipt
+                        set stale-receipts to stale-receipts plus 1
+                    end when
+                end repeat
+                !!! Once a reply has started, a second response cannot overwrite it.
+                evaluate reply with server, ready.handle, "wrong response", no
+                when (stream-reply-budget with server, ready.handle, receipt) is at least 0 then
+                    append (build source with handle being ready.handle, receipt being receipt, sent being 0, mode being request.target) to offered
+                end when
+            otherwise
+                value message is switch request.target
+                    case "/retired" then stop switching with (closed-early becomes text)
+                    case "/stale" then stop switching with (stale-receipts becomes text)
+                    otherwise stop switching with "small reply"
+                end switch
+                value answer is text-response with message
+                evaluate reply with server, ready.handle, (render-response with answer, request.verb), ready.keep-alive
+                when request.target equals "/shutdown" then set running to no end when
+            end when
+        end when
+        variable pending as array of source is []
+        repeat for each current in offered
+            value budget is stream-reply-budget with server, current.handle, current.receipt
+            when budget is less than 0 and current.sent is less than full-width then
+                set closed-early to closed-early plus 1
+            end when
+            when budget is at least 0 then
+                when budget is greater than 0 then
+                    when current.sent equals 0 then
+                        when write-stream-reply with server, current.handle, current.receipt, "" then give 7 end when
+                        when write-stream-reply with server, current.handle, current.receipt, (fragment plus "x") then give 8 end when
+                    end when
+                    when budget is less than 65536 then
+                        value excess is nil.std.text::substring with fragment, 0, budget plus 1
+                        when write-stream-reply with server, current.handle, current.receipt, excess then give 10 end when
+                    end when
+                    when current.mode equals "/short" and current.sent is greater than 0 then
+                        evaluate abort-stream-reply with server, current.handle, current.receipt
+                    otherwise
+                        value bytes is nil.std.text::substring with fragment, 0, budget
+                        when not (write-stream-reply with server, current.handle, current.receipt, bytes) then give 9 end when
+                        set current.sent to current.sent plus budget
+                    end when
+                end when
+                append current to pending
+            end when
+        end repeat
+        set offered to pending
+    end repeat
+    evaluate stop-engine with server
+    give 0
+end paragraph

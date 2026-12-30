@@ -164,18 +164,22 @@ public render-response receives response as http-response, verb as request-metho
     value suppressed is (body-is-suppressed with verb being verb)
         or (status-forbids-body with code being response.code)
     value body is when suppressed give "" otherwise give response.body end when
+    value length is nil.std.text::length with s being response.body
+    give (render-response-head with response, length) plus body
+end paragraph
 
+!!! Render the head of a fixed-length representation without creating a body.
+public render-response-head receives response as http-response, length as number returns text begin paragraph
     variable fields is response.fields
     when not (status-forbids-body with code being response.code) then
         set fields to set-field with fields being fields, name being "Content-Length",
-            content being (count-text with amount being (nil.std.text::length with s being response.body))
+            content being (count-text with amount being length)
     end when
 
     give "HTTP/1.1 " plus (status-digits with code being response.code) plus " "
         plus (reason-phrase with code being response.code) plus (crlf with nothing)
         plus (render-fields with fields being fields)
         plus (crlf with nothing)
-        plus body
 end paragraph
 
 

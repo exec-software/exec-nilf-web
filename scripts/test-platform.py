@@ -23,16 +23,33 @@ import sys
 import time
 
 REPO = Path(__file__).resolve().parents[1]
-UNIT_CHECKS = 1128
-WIRE_CHECKS = 38  # Includes the real first-byte deadline check.
+UNIT_CHECKS = 1180  # Includes ASCII field name comparison and response framing checks.
+WIRE_CHECKS = 65  # Includes route-specific POST budgets and the real first-byte deadline.
 STATIC_CHECKS = 15
 WIRE_ORACLE_CHECKS = 16
-HOST_CHECKS = {"Linux": 87, "Darwin": 87, "Windows": 90}
+HOST_CHECKS = {"Linux": 114, "Darwin": 87, "Windows": 90}
 
 
 def require(good: bool, message: str):
     if not good:
         raise AssertionError(message)
+
+
+def verify_framework_checkout(root: Path, expected: str) -> int:
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(root), *args], text=True, timeout=30).strip()
+
+    require(bool(re.fullmatch(r"[0-9a-f]{40}", expected)), "framework revision must be a full commit SHA")
+    require(git("rev-parse", "HEAD") == expected, "framework checkout is not the pinned revision")
+    # Flat framework pins have no entries. An uninitialized source unit
+    # can leave the parent working tree clean while its directory is empty.
+    units = git("submodule", "status", "--recursive").splitlines()
+    require(not any(line.startswith(("-", "+", "U")) for line in units),
+            "NIL source units must be initialized at their pinned commits. "
+            "Run git submodule update --init --recursive in the framework checkout.")
+    require(not git("status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"),
+            "framework checkout has local changes")
+    return len(units)
 
 
 def digest(path: Path) -> str:
@@ -45,7 +62,7 @@ def tree_pin(root: Path) -> dict[str, str]:
 
 
 def source_pin() -> dict[str, str]:
-    sources = sorted((REPO / "src").rglob("*.matrix"))
+    sources = [path for path in (REPO / "src").rglob("*") if path.suffix in (".matrix", ".ny")]
     sources += [path for path in (REPO / "tests").rglob("*")
                 if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"]
     sources += [REPO / "scripts/test-http-wire.py", Path(__file__).resolve()]
@@ -148,6 +165,17 @@ def drain(check, seconds: float) -> bool:
     return True
 
 
+# Windows reports unsigned DWORD exit codes. Python 3.12 passes SystemExit
+# through a signed C long, so forward the same bits as a signed 32-bit value.
+# The child cannot start until the parent has assigned us to its job.
+WINDOWS_BOOTSTRAP = (
+    "import subprocess,sys; "
+    "go=sys.stdin.buffer.read(1); "
+    "code=subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL) if go==b'G' else 125; "
+    "sys.exit(code if code < 0x80000000 else code - 0x100000000)"
+)
+
+
 def run(command: list[str], *, cwd: Path, env: dict[str, str], evidence: Path,
         label: str, timeout: int) -> dict:
     started = time.monotonic()
@@ -164,10 +192,7 @@ def run(command: list[str], *, cwd: Path, env: dict[str, str], evidence: Path,
                 # Isolated bootstrap cannot spawn the actual command until its
                 # inherited job has been assigned. It waits for that command so
                 # Popen's exit status remains the command's status on Windows.
-                bootstrap = ("import subprocess,sys; "
-                    "go=sys.stdin.buffer.read(1); "
-                    "sys.exit(subprocess.call(sys.argv[1:],stdin=subprocess.DEVNULL) if go==b'G' else 125)")
-                process = subprocess.Popen([sys.executable, "-I", "-S", "-c", bootstrap, *command],
+                process = subprocess.Popen([sys.executable, "-I", "-S", "-c", WINDOWS_BOOTSTRAP, *command],
                     cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr)
                 row["pid"] = process.pid
                 job.assign(process)
@@ -240,7 +265,9 @@ def run(command: list[str], *, cwd: Path, env: dict[str, str], evidence: Path,
     if problem:
         raise problem
     require(row["cleanup_verified"], label + " process cleanup could not be verified")
-    require(row.get("exit_code") == 0, label + " failed; see preserved logs")
+    code = row["exit_code"]
+    status = f"{code} (0x{code:08X})" if os.name == "nt" else str(code)
+    require(code == 0, f"{label} failed with exit code {status}. See preserved logs.")
     return row
 
 
@@ -346,12 +373,8 @@ def main() -> int:
         report.update(source_sha256=pins, tools_sha256=tools, nilstd_before=roots_before)
         if args.framework_root:
             checkout = args.framework_root.resolve(strict=True)
-            expected = args.framework_revision
-            require(bool(re.fullmatch(r"[0-9a-f]{40}", expected)), "framework revision must be a full commit SHA")
-            actual = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True, timeout=15).strip()
-            dirty = subprocess.check_output(["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=no"], text=True, timeout=15)
-            require(actual == expected and not dirty, "framework checkout is not the pinned clean revision")
-            report["framework_revision"] = actual
+            report["framework_unit_count"] = verify_framework_checkout(checkout, args.framework_revision)
+            report["framework_revision"] = args.framework_revision
         env = {key: value for key, value in os.environ.items() if not key.startswith(("NIL_", "NY_", "NILWEB_"))}
         env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", TMPDIR=str(work), TMP=str(work), TEMP=str(work))
         report["host"] = run([str(args.host_contract)], cwd=work, env=env, evidence=evidence,
@@ -405,9 +428,8 @@ def main() -> int:
         if args.framework_root:
             try:
                 checkout = args.framework_root.resolve()
-                current = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True, timeout=15).strip()
-                dirty = subprocess.check_output(["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=no"], text=True, timeout=15)
-                report["framework_unchanged"] = current == args.framework_revision and not dirty
+                units = verify_framework_checkout(checkout, args.framework_revision)
+                report["framework_unchanged"] = units == report.get("framework_unit_count")
             except Exception as error:
                 report["framework_unchanged"] = False
                 report.setdefault("integrity_errors", {})["framework_unchanged"] = type(error).__name__

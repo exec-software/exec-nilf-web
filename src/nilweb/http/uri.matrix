@@ -209,7 +209,7 @@ end paragraph
 !!! the grammar says, and because a byte above 127 is then excluded by
 !!! construction rather than by having been left off a list.
 
-is-unreserved-byte receives code as number returns boolean begin paragraph
+public is-unreserved-byte receives code as number returns boolean begin paragraph
     value is-upper is code is at least 65 and code is at most 90
     value is-lower is code is at least 97 and code is at most 122
     value is-digit is code is at least 48 and code is at most 57

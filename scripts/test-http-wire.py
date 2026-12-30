@@ -225,6 +225,108 @@ def exercise(port: int, rows: list[dict], real_deadline: bool):
     for name, fields, body, status in invalid:
         case(name + " rejects and closes before pipeline", lambda f=fields, b=body, s=status: rejection(f, b, s))
 
+    def large_headers(amount: int, target: bytes = b"/large-post", method: bytes = b"POST") -> bytes:
+        return request(target, f"Content-Length: {amount}\r\n".encode(), method=method)
+
+    def extended_fixed_frame():
+        amount = 3 * 1024 * 1024 - len(large_headers(3 * 1024 * 1024))
+        unit = "fragmented café 水\r\n".encode()
+        body = (unit * (1 + amount // len(unit)))[:amount]
+        headers = large_headers(amount)
+        assert len(headers) + len(body) == 3 * 1024 * 1024
+        with Peer(port) as peer:
+            peer.send(headers[:9])
+            peer.send(headers[9:])
+            for offset in range(0, len(body) - 127, 14989):
+                end = min(offset + 14989, len(body) - 127)
+                peer.send(body[offset:end])
+            peer.send(body[-127:] + request(b"/after-large", b"Connection: close\r\n"))
+            check_response(peer, b"/large-post|" + body)
+            check_response(peer, b"/after-large|")
+            peer.closed()
+    case("opted-in fixed frame at exact wire cap preserves fragmented body and surplus", extended_fixed_frame)
+
+    other_target = b"/other-large-post"
+    other_maximum = 2 * 1024 * 1024
+    other_amount = other_maximum - len(large_headers(other_maximum, other_target))
+
+    def second_fixed_frame():
+        body = b"s" * other_amount
+        headers = large_headers(other_amount, other_target)
+        assert len(headers) + len(body) == other_maximum
+        with Peer(port) as peer:
+            peer.send(headers + body)
+            check_response(peer, other_target + b"|" + body)
+    case("a second opted-in POST target accepts its own exact wire limit", second_fixed_frame)
+
+    def body_refused(headers: bytes, expected: int):
+        with Peer(port) as peer:
+            peer.send(headers)
+            status, fields, body = peer.response()
+            assert status == expected and fields.get(b"connection") == b"close" and not body
+            peer.closed()
+    case("larger declaration on another path retains normal cap",
+         lambda: body_refused(large_headers(2 * 1024 * 1024, b"/large-post/other"), 413))
+    case("larger declaration on another method retains normal cap",
+         lambda: body_refused(large_headers(2 * 1024 * 1024, method=b"PUT"), 413))
+    case("larger declaration over opted-in cap rejects before waiting",
+         lambda: body_refused(large_headers(3 * 1024 * 1024), 413))
+    case("updating the second target enforces its smaller cap independently",
+         lambda: body_refused(large_headers(other_amount + 1, other_target), 413))
+    case("opt-in keeps ordinary chunked-body cap",
+         lambda: body_refused(request(b"/large-post", b"Transfer-Encoding: chunked\r\n", b"100000\r\n", b"POST"), 413))
+
+    def segment_frame(target: bytes, maximum: int):
+        amount = maximum - len(large_headers(maximum, target))
+        headers = large_headers(amount, target)
+        body = b"t" * amount
+        assert len(headers) + len(body) == maximum
+        with Peer(port) as peer:
+            peer.send(headers[:14])
+            peer.send(headers[14:] + body + request(b"/after-item", b"Connection: close\r\n"))
+            check_response(peer, target + b"|" + body)
+            check_response(peer, b"/after-item|")
+            peer.closed()
+        body_refused(large_headers(amount + 1, target), 413)
+
+    segment_target = b"/items/Az09-._~:1/save"
+    case("single raw identifier accepts exactly its updated wire limit and preserves pipeline",
+         lambda: segment_frame(segment_target, 2097152))
+    case("another suffix on the same prefix has an independent limit",
+         lambda: segment_frame(b"/items/q/copy", 2621440))
+    case("terminal identifier accepts its full 256 byte bound",
+         lambda: segment_frame(b"/uploads/" + b"a" * 256, 2097152))
+    case("an exact route takes priority over the matching segment route",
+         lambda: segment_frame(b"/items/fixed/save", 1572864))
+    for invalid_target in (b"/items//save", b"/items/a/b/save", b"/items/a/save/",
+                           b"/items/a/save?x=1", b"/items/a/save-more", b"/items/a%2Fb/save",
+                           b"/items/%61/save", b"/items/a+b/save", b"/items/./save",
+                           b"/items/../save", b"/items/" + b"a" * 257 + b"/save", b"/uploads/a/b"):
+        case("ordinary limit for " + invalid_target[:40].decode(),
+             lambda target=invalid_target: body_refused(large_headers(1200000, target), 413))
+    case("segment registration applies only to POST",
+         lambda: body_refused(large_headers(1200000, segment_target, b"PUT"), 413))
+    case("segment registration keeps ordinary chunked limit",
+         lambda: body_refused(request(segment_target, b"Transfer-Encoding: chunked\r\n", b"100000\r\n", b"POST"), 413))
+
+    def extended_reservations(segmented=False):
+        amount = 3 * 1024 * 1024 - len(large_headers(3 * 1024 * 1024))
+        with Peer(port) as first, Peer(port) as second:
+            first.send(large_headers(1900000, segment_target) if segmented else large_headers(amount))
+            second.send(large_headers(amount))
+            time.sleep(0.075)
+            body_refused(large_headers(other_amount, other_target), 503)
+            first.socket.shutdown(socket.SHUT_WR)
+            first.closed()
+            with Peer(port) as replacement:
+                replacement.send(large_headers(1900000, segment_target) if segmented
+                                 else large_headers(other_amount, other_target))
+                replacement.socket.shutdown(socket.SHUT_WR)
+                replacement.closed()
+    case("concurrent large request reservations are bounded and released on disconnect", extended_reservations)
+    case("segment and fixed routes share reservations and release on disconnect",
+         lambda: extended_reservations(segmented=True))
+
     def expectation(fields: bytes):
         with Peer(port) as peer:
             peer.socket.settimeout(2)
@@ -378,7 +480,8 @@ def main() -> int:
     if args.output == REPO or REPO in args.output.parents:
         parser.error("--output must be outside the source checkout")
     args.output.mkdir(parents=True, exist_ok=False)
-    sources = [REPO / "src/nilweb/http/framing.matrix", REPO / "src/nilweb/server/engine.matrix", REPO / "tests/wire-server.matrix", Path(__file__).resolve()]
+    sources = [REPO / "src/nilweb/http/framing.matrix", REPO / "src/nilweb/http/uri.matrix",
+               REPO / "src/nilweb/server/engine.matrix", REPO / "tests/wire-server.matrix", Path(__file__).resolve()]
     pins = {str(p.relative_to(REPO)): digest(p) for p in sources}
     tools = {str(p.resolve()): digest(p) for p in (args.compiler, args.interpreter)}
     report = {"schema": "nilweb.http-wire.v1", "status": "FAIL", "source_sha256": pins, "tools_sha256": tools, "roots": [], "parent_process_group": args.parent_process_group}
