@@ -4,3 +4,7 @@ build/
 
 # Local Djinn packages and build outputs
 /.execute/djinn-void/
+
+# Python test caches
+__pycache__/
+*.pyc
